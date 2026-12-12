@@ -1,0 +1,18 @@
+[Unit]
+Description=High-Performance Hybrid Storage Message Bus Daemon
+After=network.target local-fs.target
+
+[Service]
+Type=simple
+User=msgbus
+Group=msgbus
+WorkingDirectory=/var/lib/msgbus
+ExecStart=/usr/local/bin/msgbusd 9092 /var/lib/msgbus/data
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target
