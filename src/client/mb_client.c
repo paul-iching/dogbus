@@ -23,6 +23,9 @@ struct mb_client {
     atomic_uint_fast64_t next_req_id;
 
     char              stream_name[MB_STREAM_NAME_MAX];
+    char              consumer_name[64];
+    bool              auto_ack;
+    bool              auto_ack_set;
     atomic_int        state;
     atomic_uint_fast64_t local_expected_seq;
     uint64_t          last_push_recv_ms;
@@ -75,6 +78,9 @@ static int send_all_frame(mb_client_t *cli, const mb_frame_header_t *hdr, const 
     return 0;
 }
 
+static void send_ack_nack(mb_client_t *cli, uint8_t opcode,
+                          const char *stream_name, const char *consumer_name, uint64_t seq);
+
 static void send_pull_request(mb_client_t *cli, uint64_t begin_seq, uint64_t end_seq) {
     if (cli->pull_in_flight || begin_seq > end_seq) return;
     cli->pull_in_flight = true;
@@ -112,6 +118,9 @@ static void flush_reorder_buffer(mb_client_t *cli) {
             cli->deliver_cb(slot->seq, slot->uuid, slot->tm_create,
                             slot->payload, slot->payload_len, false, cli->deliver_ctx);
         }
+        if (cli->auto_ack && cli->consumer_name[0]) {
+            send_ack_nack(cli, OP_ACK_REQ, cli->stream_name, cli->consumer_name, slot->seq);
+        }
         cmn_free(slot->payload);
         memset(slot, 0, sizeof(*slot));
         exp++;
@@ -132,6 +141,9 @@ static void handle_push_or_gap(mb_client_t *cli, uint64_t seq, uint64_t tm,
     if (seq == exp) {
         if (cli->deliver_cb) {
             cli->deliver_cb(seq, uuid, tm, payload, plen, false, cli->deliver_ctx);
+        }
+        if (cli->auto_ack && cli->consumer_name[0]) {
+            send_ack_nack(cli, OP_ACK_REQ, cli->stream_name, cli->consumer_name, seq);
         }
         atomic_store_explicit(&cli->local_expected_seq, exp + 1, memory_order_release);
         flush_reorder_buffer(cli);
@@ -278,7 +290,29 @@ static void *client_io_loop(void *arg) {
     return NULL;
 }
 
-mb_client_t *mb_client_connect(const char *host, int port) {
+static mb_status_t client_auth(mb_client_t *cli, const char *token) {
+    size_t tlen = token ? cmn_strlen(token) : 0;
+    uint64_t rid = atomic_fetch_add(&cli->next_req_id, 1);
+    pthread_mutex_lock(&cli->sync_lock);
+    cli->sync_done = false;
+    cli->sync_req_id = rid;
+    pthread_mutex_unlock(&cli->sync_lock);
+
+    mb_frame_header_t hdr = {
+        .magic = MB_PROTO_MAGIC, .version = MB_PROTO_VERSION,
+        .opcode = OP_AUTH_REQ, .flags = FLAG_HIGH_PRIO,
+        .status = 0, .req_id = rid, .body_len = tlen
+    };
+    send_all_frame(cli, &hdr, token);
+
+    pthread_mutex_lock(&cli->sync_lock);
+    while (!cli->sync_done) pthread_cond_wait(&cli->sync_cond, &cli->sync_lock);
+    mb_status_t st = (mb_status_t)cli->sync_hdr.status;
+    pthread_mutex_unlock(&cli->sync_lock);
+    return st;
+}
+
+mb_client_t *mb_client_connect_auth(const char *host, int port, const char *token) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return NULL;
     int one = 1;
@@ -306,7 +340,24 @@ mb_client_t *mb_client_connect(const char *host, int port) {
     cli->last_push_recv_ms = now_mono_ms();
 
     pthread_create(&cli->io_tid, NULL, client_io_loop, cli);
+    const char *tok = token;
+    if (!tok || !tok[0]) tok = getenv("MSGBUS_AUTH_TOKEN");
+    if (!tok || !tok[0]) tok = getenv("MSGBUS_ADMIN_TOKEN");
+    if (client_auth(cli, tok ? tok : "") != STATUS_OK) {
+        mb_client_close(cli);
+        return NULL;
+    }
     return cli;
+}
+
+mb_client_t *mb_client_connect(const char *host, int port) {
+    return mb_client_connect_auth(host, port, NULL);
+}
+
+void mb_client_set_auto_ack(mb_client_t *cli, bool enabled) {
+    if (!cli) return;
+    cli->auto_ack = enabled;
+    cli->auto_ack_set = true;
 }
 
 void mb_client_close(mb_client_t *cli) {
@@ -471,6 +522,124 @@ mb_status_t mb_client_publish(mb_client_t *cli, const char *stream_name,
         if (out_assigned_seq) *out_assigned_seq = be64toh(a_be);
         if (out_max_seq) *out_max_seq = be64toh(m_be);
     }
+    pthread_mutex_unlock(&cli->sync_lock);
+    return st;
+}
+
+static void send_ack_nack(mb_client_t *cli, uint8_t opcode,
+                          const char *stream_name, const char *consumer_name, uint64_t seq) {
+    uint16_t slen = (uint16_t)cmn_strlen(stream_name);
+    uint8_t clen = (uint8_t)cmn_strlen(consumer_name);
+    size_t blen = 2 + slen + 1 + clen + 8;
+    uint8_t *buf = cmn_alloc(blen);
+    uint16_t slen_be = htobe16(slen);
+    uint64_t seq_be = htobe64(seq);
+    cmn_memcpy(buf, &slen_be, 2);
+    cmn_memcpy(buf + 2, stream_name, slen);
+    buf[2 + slen] = clen;
+    cmn_memcpy(buf + 3 + slen, consumer_name, clen);
+    cmn_memcpy(buf + 3 + slen + clen, &seq_be, 8);
+    mb_frame_header_t hdr = {
+        .magic = MB_PROTO_MAGIC, .version = MB_PROTO_VERSION,
+        .opcode = opcode, .flags = FLAG_HIGH_PRIO,
+        .status = 0, .req_id = atomic_fetch_add(&cli->next_req_id, 1),
+        .body_len = blen
+    };
+    send_all_frame(cli, &hdr, buf);
+    cmn_free(buf);
+}
+
+int mb_client_subscribe_durable(mb_client_t *cli, const char *stream_name,
+                                const char *consumer_name, const char *group_name,
+                                uint64_t begin_seq, uint32_t stats_interval_ms,
+                                mb_on_deliver_fn cb, void *cb_ctx) {
+    cmn_snprintf(cli->consumer_name, sizeof(cli->consumer_name), "%s",
+                 consumer_name ? consumer_name : "");
+    if (!cli->auto_ack_set) cli->auto_ack = true;
+    cmn_snprintf(cli->stream_name, sizeof(cli->stream_name), "%s", stream_name);
+    cli->deliver_cb = cb;
+    cli->deliver_ctx = cb_ctx;
+    if (begin_seq > 0 && begin_seq != UINT64_MAX) {
+        atomic_store(&cli->local_expected_seq, begin_seq);
+    }
+
+    uint16_t slen = (uint16_t)cmn_strlen(stream_name);
+    uint8_t clen = (uint8_t)cmn_strlen(cli->consumer_name);
+    uint8_t glen = (uint8_t)(group_name ? cmn_strlen(group_name) : 0);
+    size_t blen = 2 + slen + 12 + 1 + clen + 1 + glen;
+    uint8_t *buf = cmn_alloc(blen);
+    uint16_t slen_be = htobe16(slen);
+    uint64_t b_be = htobe64(begin_seq);
+    uint32_t st_be = htobe32(stats_interval_ms);
+    cmn_memcpy(buf, &slen_be, 2);
+    cmn_memcpy(buf + 2, stream_name, slen);
+    cmn_memcpy(buf + 2 + slen, &b_be, 8);
+    cmn_memcpy(buf + 2 + slen + 8, &st_be, 4);
+    buf[2 + slen + 12] = clen;
+    if (clen) cmn_memcpy(buf + 2 + slen + 13, cli->consumer_name, clen);
+    buf[2 + slen + 13 + clen] = glen;
+    if (glen) cmn_memcpy(buf + 2 + slen + 14 + clen, group_name, glen);
+
+    uint64_t rid = atomic_fetch_add(&cli->next_req_id, 1);
+    pthread_mutex_lock(&cli->sync_lock);
+    cli->sync_done = false;
+    cli->sync_req_id = rid;
+    pthread_mutex_unlock(&cli->sync_lock);
+
+    mb_frame_header_t hdr = {
+        .magic = MB_PROTO_MAGIC, .version = MB_PROTO_VERSION,
+        .opcode = OP_SUB_REQ, .flags = FLAG_HIGH_PRIO,
+        .status = 0, .req_id = rid, .body_len = blen
+    };
+    send_all_frame(cli, &hdr, buf);
+    cmn_free(buf);
+
+    pthread_mutex_lock(&cli->sync_lock);
+    while (!cli->sync_done) pthread_cond_wait(&cli->sync_cond, &cli->sync_lock);
+    mb_status_t st = (mb_status_t)cli->sync_hdr.status;
+    if (st == STATUS_OK && cli->sync_hdr.body_len >= 24) {
+        uint64_t cur_be;
+        cmn_memcpy(&cur_be, cli->sync_body + 8, 8);
+        atomic_store(&cli->local_expected_seq, be64toh(cur_be));
+    }
+    pthread_mutex_unlock(&cli->sync_lock);
+    return (st == STATUS_OK) ? 0 : -1;
+}
+
+mb_status_t mb_client_ack(mb_client_t *cli, const char *stream_name,
+                          const char *consumer_name, uint64_t seq) {
+    send_ack_nack(cli, OP_ACK_REQ, stream_name, consumer_name, seq);
+    return STATUS_OK;
+}
+
+mb_status_t mb_client_nack(mb_client_t *cli, const char *stream_name,
+                           const char *consumer_name, uint64_t seq) {
+    send_ack_nack(cli, OP_NACK_REQ, stream_name, consumer_name, seq);
+    return STATUS_OK;
+}
+
+mb_status_t mb_client_delete_stream(mb_client_t *cli, const char *stream_name) {
+    uint16_t slen = (uint16_t)cmn_strlen(stream_name);
+    size_t blen = 2 + slen;
+    uint8_t *buf = cmn_alloc(blen);
+    uint16_t slen_be = htobe16(slen);
+    cmn_memcpy(buf, &slen_be, 2);
+    cmn_memcpy(buf + 2, stream_name, slen);
+    uint64_t rid = atomic_fetch_add(&cli->next_req_id, 1);
+    pthread_mutex_lock(&cli->sync_lock);
+    cli->sync_done = false;
+    cli->sync_req_id = rid;
+    pthread_mutex_unlock(&cli->sync_lock);
+    mb_frame_header_t hdr = {
+        .magic = MB_PROTO_MAGIC, .version = MB_PROTO_VERSION,
+        .opcode = OP_DELETE_STREAM_REQ, .flags = FLAG_HIGH_PRIO,
+        .status = 0, .req_id = rid, .body_len = blen
+    };
+    send_all_frame(cli, &hdr, buf);
+    cmn_free(buf);
+    pthread_mutex_lock(&cli->sync_lock);
+    while (!cli->sync_done) pthread_cond_wait(&cli->sync_cond, &cli->sync_lock);
+    mb_status_t st = (mb_status_t)cli->sync_hdr.status;
     pthread_mutex_unlock(&cli->sync_lock);
     return st;
 }

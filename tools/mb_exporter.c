@@ -44,7 +44,30 @@ static int dial_msgbus(const char *host, int port) {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+            const char *tok = getenv("MSGBUS_ADMIN_TOKEN");
+            if (!tok || !tok[0]) tok = getenv("MSGBUS_AUTH_TOKEN");
+            if (!tok) tok = "";
+            size_t tlen = strlen(tok);
+            mb_frame_header_t ah = {
+                .magic = MB_PROTO_MAGIC, .version = MB_PROTO_VERSION,
+                .opcode = OP_AUTH_REQ, .flags = FLAG_HIGH_PRIO,
+                .status = 0, .req_id = 1, .body_len = tlen
+            };
+            uint8_t wire[MB_FRAME_HEADER_SIZE];
+            mb_encode_header(wire, &ah);
+            uint8_t rh[MB_FRAME_HEADER_SIZE];
+            mb_frame_header_t resp;
+            if (send(fd, wire, MB_FRAME_HEADER_SIZE, 0) != MB_FRAME_HEADER_SIZE ||
+                (tlen > 0 && send(fd, tok, tlen, 0) != (ssize_t)tlen) ||
+                recv(fd, rh, MB_FRAME_HEADER_SIZE, MSG_WAITALL) != MB_FRAME_HEADER_SIZE ||
+                mb_decode_header(rh, &resp) != 0 || resp.status != STATUS_OK) {
+                close(fd);
+                fd = -1;
+                continue;
+            }
+            break;
+        }
         close(fd);
         fd = -1;
     }

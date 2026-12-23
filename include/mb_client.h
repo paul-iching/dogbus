@@ -21,7 +21,19 @@ typedef void (*mb_on_deliver_fn)(uint64_t seq, const uint8_t msg_uuid[16],
 typedef struct mb_client mb_client_t;
 
 mb_client_t *mb_client_connect(const char *host, int port);
+mb_client_t *mb_client_connect_auth(const char *host, int port, const char *token);
 void         mb_client_close(mb_client_t *cli);
+
+int          mb_client_subscribe_durable(mb_client_t *cli, const char *stream_name,
+                                         const char *consumer_name, const char *group_name,
+                                         uint64_t begin_seq, uint32_t stats_interval_ms,
+                                         mb_on_deliver_fn cb, void *cb_ctx);
+void         mb_client_set_auto_ack(mb_client_t *cli, bool enabled);
+mb_status_t  mb_client_ack(mb_client_t *cli, const char *stream_name,
+                           const char *consumer_name, uint64_t seq);
+mb_status_t  mb_client_nack(mb_client_t *cli, const char *stream_name,
+                            const char *consumer_name, uint64_t seq);
+mb_status_t  mb_client_delete_stream(mb_client_t *cli, const char *stream_name);
 
 mb_status_t  mb_client_create_stream(mb_client_t *cli,
                                      const char *stream_name,

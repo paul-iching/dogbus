@@ -100,8 +100,26 @@ void mb_stream_publish(mb_stream_t *s, mb_dedup_table_t *dedup,
     uint64_t next_seq = cur_max + 1;
 
     uint64_t orig_seq = 0;
-    bool hit = mb_dedup_upsert(dedup, msg_uuid, server_now_sec, next_seq, &orig_seq);
+    bool hit = mb_dedup_upsert(dedup, s->name, msg_uuid, server_now_sec, next_seq, &orig_seq);
     if (hit) {
+        mb_batch_frame_t *cur = NULL;
+        for (int lvl = MB_SKIP_MAX_LEVEL - 1; lvl >= 0; lvl--) {
+            mb_batch_frame_t *next = cur ? cur->skip_next[lvl] : s->skip_head[lvl];
+            while (next && next->start_seq <= orig_seq) {
+                cur = next;
+                next = cur->skip_next[lvl];
+            }
+        }
+        if (cur && orig_seq >= cur->start_seq && orig_seq <= cur->end_seq) {
+            size_t idx = (size_t)(orig_seq - cur->start_seq);
+            mb_msg_record_t *old = get_slot_record(cur, idx);
+            out_res->prev_tm = old->msg_tm_create;
+            out_res->prev_len = old->payload_len;
+            cmn_memcpy(out_res->prev_uuid, old->msg_uuid, 16);
+            if (old->payload_len > 0 && old->payload_len <= sizeof(out_res->prev_payload)) {
+                cmn_memcpy(out_res->prev_payload, old->payload, old->payload_len);
+            }
+        }
         mb_status_t ow_st = overwrite_in_place_locked(s, orig_seq, msg_uuid,
                                                       msg_tm_create, payload, payload_len);
         bool need_notify = false;
@@ -122,7 +140,7 @@ void mb_stream_publish(mb_stream_t *s, mb_dedup_table_t *dedup,
     }
 
     if (s->mode == STREAM_MODE_STRICT && expected_seq != next_seq) {
-        mb_dedup_remove(dedup, msg_uuid);
+        mb_dedup_remove(dedup, s->name, msg_uuid);
         pthread_spin_unlock(&s->lock);
 
         out_res->status  = (expected_seq > next_seq) ? ERR_SEQ_GAP : ERR_SEQ_STALE;
@@ -130,15 +148,20 @@ void mb_stream_publish(mb_stream_t *s, mb_dedup_table_t *dedup,
         out_res->max_seq = cur_max;
         return;
     }
-    pthread_spin_unlock(&s->lock);
 
     uint64_t assigned = 0;
-    mb_status_t st = mb_stream_append_loose(s, msg_uuid, msg_tm_create,
-                                            payload, payload_len, &assigned);
+    mb_status_t st = mb_stream_append_locked(s, msg_uuid, msg_tm_create,
+                                             payload, payload_len, &assigned);
     if (st != STATUS_OK) {
-        mb_dedup_remove(dedup, msg_uuid);
+        mb_dedup_remove(dedup, s->name, msg_uuid);
+        pthread_spin_unlock(&s->lock);
+        out_res->status = st;
+        return;
     }
-    out_res->status       = st;
+    mb_dedup_set_seq(dedup, s->name, msg_uuid, assigned);
+    pthread_spin_unlock(&s->lock);
+
+    out_res->status       = STATUS_OK;
     out_res->assigned_seq = assigned;
     out_res->max_seq      = assigned;
 }

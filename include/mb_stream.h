@@ -73,6 +73,10 @@ typedef struct {
     uint64_t    req_seq;
     uint64_t    max_seq;
     uint64_t    server_now_sec;
+    uint64_t    prev_tm;
+    uint32_t    prev_len;
+    uint8_t     prev_uuid[16];
+    uint8_t     prev_payload[65536];
 } mb_pub_result_t;
 
 typedef struct {
@@ -93,12 +97,25 @@ mb_status_t  mb_stream_append_loose(mb_stream_t *s,
                                     uint64_t msg_tm_create,
                                     const void *payload, uint32_t payload_len,
                                     uint64_t *out_assigned_seq);
+mb_status_t  mb_stream_append_locked(mb_stream_t *s,
+                                     const uint8_t msg_uuid[16],
+                                     uint64_t msg_tm_create,
+                                     const void *payload, uint32_t payload_len,
+                                     uint64_t *out_assigned_seq);
 
 void mb_stream_publish(mb_stream_t *s, mb_dedup_table_t *dedup,
                        const uint8_t msg_uuid[16], uint64_t msg_tm_create,
                        uint64_t expected_seq, uint64_t server_now_sec,
                        const void *payload, uint32_t payload_len,
                        mb_pub_result_t *out_res);
+
+int mb_stream_rollback_append(mb_stream_t *s, uint64_t seq);
+int mb_stream_rollback_overwrite(mb_stream_t *s, uint64_t seq,
+                                 const uint8_t msg_uuid[16],
+                                 uint64_t msg_tm_create,
+                                 const void *payload, uint32_t payload_len);
+int mb_stream_copy_record(mb_stream_t *s, uint64_t seq,
+                          mb_msg_record_t *out_hdr, void *payload_buf, size_t buf_cap);
 
 void mb_stream_pull_range(mb_stream_t *s, uint64_t begin_seq, uint64_t end_seq,
                           size_t max_fetch_bytes, uint32_t max_fetch_msgs,
@@ -111,5 +128,7 @@ void             mb_stream_unsubscribe(mb_stream_t *s, uint64_t consumer_id);
 
 int mb_stream_poll_next(mb_stream_t *s, mb_sub_cursor_t *cur,
                         mb_msg_record_t *out_hdr, void *payload_buf, size_t buf_cap);
+int mb_stream_peek_seq(mb_stream_t *s, uint64_t seq,
+                       mb_msg_record_t *out_hdr, void *payload_buf, size_t buf_cap);
 
 #endif /* MB_STREAM_H */

@@ -29,6 +29,7 @@ static void on_msg_delivered(uint64_t seq, const uint8_t msg_uuid[16],
 }
 
 int main(void) {
+    setenv("MSGBUS_AUTH_TOKEN", "dogbus-test-token", 1);
     int u1 = system("rm -rf /tmp/mb_e2e_data");
     (void)u1;
     pid_t srv_pid = fork();

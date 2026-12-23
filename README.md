@@ -25,7 +25,10 @@ cmake -B build-asan -DSANITIZE=asan && cmake --build build-asan -j
 cmake -B build-rel -DSANITIZE=none && cmake --build build-rel -j
 
 # 3. Start daemon, create streams, benchmark & monitor
-./build-rel/msgbusd 9092 ./msgbus_data &
+# Default bind is 127.0.0.1. Token comes from MSGBUS_AUTH_TOKEN or ./msgbus_data/auth.token.
+# TLS is not enabled in this build; use a local terminator if you need encryption on the wire.
+export MSGBUS_AUTH_TOKEN=change-me
+./build-rel/msgbusd 9092 ./msgbus_data 127.0.0.1 &
 ./build-rel/mb_cli create 127.0.0.1 9092 orders.strict strict 2048
 ./build-rel/mb_bench 127.0.0.1 9092 8 10000 256 10
 ./build-rel/mb_cli metrics 127.0.0.1 9092

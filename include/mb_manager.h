@@ -39,6 +39,7 @@ void                 mb_manager_destroy(mb_server_manager_t *mgr);
 
 int  mb_manager_register_stream(mb_server_manager_t *mgr, mb_stream_t *s,
                                 mb_cold_store_t *cs, uint64_t max_cold_bytes);
+void mb_manager_unregister_stream(mb_server_manager_t *mgr, mb_stream_t *s);
 void mb_manager_set_stats_callback(mb_server_manager_t *mgr, mb_on_stats_tick_fn cb, void *ctx);
 
 int  mb_manager_start(mb_server_manager_t *mgr);

@@ -26,6 +26,7 @@ static pid_t spawn_server(const char *port_str, const char *data_dir) {
 }
 
 int main(void) {
+    setenv("MSGBUS_AUTH_TOKEN", "dogbus-test-token", 1);
     const char *dir = "/tmp/mb_chaos_data";
     int u1 = system("rm -rf /tmp/mb_chaos_data");
     (void)u1;

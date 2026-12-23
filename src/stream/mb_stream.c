@@ -97,16 +97,15 @@ void mb_stream_destroy(mb_stream_t *s) {
     cmn_free(s);
 }
 
-mb_status_t mb_stream_append_loose(mb_stream_t *s,
-                                   const uint8_t msg_uuid[16],
-                                   uint64_t msg_tm_create,
-                                   const void *payload, uint32_t payload_len,
-                                   uint64_t *out_assigned_seq) {
+static mb_status_t append_loose_locked(mb_stream_t *s,
+                                       const uint8_t msg_uuid[16],
+                                       uint64_t msg_tm_create,
+                                       const void *payload, uint32_t payload_len,
+                                       uint64_t *out_assigned_seq) {
     size_t rec_bytes = sizeof(mb_msg_record_t) + payload_len;
     size_t slot_bytes = sizeof(mb_msg_slot_t);
     if (rec_bytes + slot_bytes > MB_BATCH_FRAME_SIZE) return ERR_INTERNAL_IO;
 
-    pthread_spin_lock(&s->lock);
     uint64_t next_seq = atomic_load_explicit(&s->max_seq, memory_order_relaxed) + 1;
 
     mb_batch_frame_t *f = s->active_frame;
@@ -146,10 +145,156 @@ mb_status_t mb_stream_append_loose(mb_stream_t *s,
     atomic_store_explicit(&s->max_seq, next_seq, memory_order_release);
     atomic_fetch_add_explicit(&s->total_msgs, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&s->total_bytes, payload_len, memory_order_relaxed);
-    pthread_spin_unlock(&s->lock);
 
     if (out_assigned_seq) *out_assigned_seq = next_seq;
     return STATUS_OK;
+}
+
+mb_status_t mb_stream_append_locked(mb_stream_t *s,
+                                    const uint8_t msg_uuid[16],
+                                    uint64_t msg_tm_create,
+                                    const void *payload, uint32_t payload_len,
+                                    uint64_t *out_assigned_seq) {
+    return append_loose_locked(s, msg_uuid, msg_tm_create, payload, payload_len,
+                               out_assigned_seq);
+}
+
+mb_status_t mb_stream_append_loose(mb_stream_t *s,
+                                   const uint8_t msg_uuid[16],
+                                   uint64_t msg_tm_create,
+                                   const void *payload, uint32_t payload_len,
+                                   uint64_t *out_assigned_seq) {
+    pthread_spin_lock(&s->lock);
+    mb_status_t st = append_loose_locked(s, msg_uuid, msg_tm_create,
+                                         payload, payload_len, out_assigned_seq);
+    pthread_spin_unlock(&s->lock);
+    return st;
+}
+
+static mb_msg_record_t *slot_record(mb_batch_frame_t *f, size_t idx) {
+    mb_msg_slot_t *slots = (mb_msg_slot_t *)f->buf;
+    if (slots[idx].flags & SLOT_FLAG_OVERFLOW) {
+        mb_msg_record_t *ovf;
+        cmn_memcpy(&ovf, &slots[idx].offset, sizeof(void *));
+        return ovf;
+    }
+    return (mb_msg_record_t *)(f->buf + slots[idx].offset);
+}
+
+int mb_stream_copy_record(mb_stream_t *s, uint64_t seq,
+                          mb_msg_record_t *out_hdr, void *payload_buf, size_t buf_cap) {
+    if (!s || seq == 0) return -1;
+    pthread_spin_lock(&s->lock);
+    mb_batch_frame_t *f = skiplist_find_frame(s, seq);
+    pthread_spin_unlock(&s->lock);
+    if (!f) return -1;
+    size_t idx = (size_t)(seq - f->start_seq);
+    mb_msg_record_t *rec = slot_record(f, idx);
+    if (rec->payload_len > buf_cap) {
+        release_batch_frame(f);
+        return -1;
+    }
+    *out_hdr = *rec;
+    if (rec->payload_len > 0 && payload_buf) cmn_memcpy(payload_buf, rec->payload, rec->payload_len);
+    release_batch_frame(f);
+    return 1;
+}
+
+int mb_stream_peek_seq(mb_stream_t *s, uint64_t seq,
+                       mb_msg_record_t *out_hdr, void *payload_buf, size_t buf_cap) {
+    return mb_stream_copy_record(s, seq, out_hdr, payload_buf, buf_cap);
+}
+
+int mb_stream_rollback_append(mb_stream_t *s, uint64_t seq) {
+    if (!s || seq == 0) return -1;
+    pthread_spin_lock(&s->lock);
+    uint64_t max_s = atomic_load_explicit(&s->max_seq, memory_order_relaxed);
+    if (max_s != seq) {
+        pthread_spin_unlock(&s->lock);
+        return -1;
+    }
+    mb_batch_frame_t *f = s->active_frame;
+    if (!f || f->msg_count == 0 || f->end_seq != seq) {
+        pthread_spin_unlock(&s->lock);
+        return -1;
+    }
+    mb_msg_slot_t *slots = (mb_msg_slot_t *)f->buf;
+    uint32_t idx = f->msg_count - 1;
+    mb_msg_record_t *rec = slot_record(f, idx);
+    uint32_t plen = rec ? rec->payload_len : 0;
+    if (slots[idx].flags & SLOT_FLAG_OVERFLOW) {
+        void *ovf;
+        cmn_memcpy(&ovf, &slots[idx].offset, sizeof(void *));
+        cmn_free(ovf);
+    } else {
+        f->tail_cursor += slots[idx].total_len;
+    }
+    slots[idx].offset = 0;
+    slots[idx].total_len = 0;
+    slots[idx].flags = 0;
+    f->msg_count--;
+    f->end_seq = (f->msg_count == 0) ? (f->start_seq - 1) : seq - 1;
+    atomic_store_explicit(&s->max_seq, seq - 1, memory_order_release);
+    if (seq == 1) atomic_store_explicit(&s->min_seq, 0, memory_order_relaxed);
+    if (atomic_load_explicit(&s->total_msgs, memory_order_relaxed) > 0) {
+        atomic_fetch_sub_explicit(&s->total_msgs, 1, memory_order_relaxed);
+    }
+    uint64_t bytes = atomic_load_explicit(&s->total_bytes, memory_order_relaxed);
+    if (bytes >= plen) atomic_store_explicit(&s->total_bytes, bytes - plen, memory_order_relaxed);
+    pthread_spin_unlock(&s->lock);
+    return 0;
+}
+
+int mb_stream_rollback_overwrite(mb_stream_t *s, uint64_t seq,
+                                 const uint8_t msg_uuid[16],
+                                 uint64_t msg_tm_create,
+                                 const void *payload, uint32_t payload_len) {
+    if (!s || seq == 0) return -1;
+    pthread_spin_lock(&s->lock);
+    mb_batch_frame_t *cur = NULL;
+    for (int lvl = MB_SKIP_MAX_LEVEL - 1; lvl >= 0; lvl--) {
+        mb_batch_frame_t *next = cur ? cur->skip_next[lvl] : s->skip_head[lvl];
+        while (next && next->start_seq <= seq) {
+            cur = next;
+            next = cur->skip_next[lvl];
+        }
+    }
+    if (!cur || seq < cur->start_seq || seq > cur->end_seq) {
+        pthread_spin_unlock(&s->lock);
+        return -1;
+    }
+    size_t idx = (size_t)(seq - cur->start_seq);
+    mb_msg_slot_t *slots = (mb_msg_slot_t *)cur->buf;
+    size_t new_rec_bytes = sizeof(mb_msg_record_t) + payload_len;
+    if (new_rec_bytes <= slots[idx].total_len && !(slots[idx].flags & SLOT_FLAG_OVERFLOW)) {
+        mb_msg_record_t *rec = (mb_msg_record_t *)(cur->buf + slots[idx].offset);
+        rec->msg_tm_create = msg_tm_create;
+        rec->payload_len = payload_len;
+        if (payload_len > 0 && payload) cmn_memcpy(rec->payload, payload, payload_len);
+        rec->crc32 = mb_crc32_compute(0, rec->payload, payload_len);
+    } else {
+        mb_msg_record_t *ovf = cmn_alloc(new_rec_bytes);
+        if (!ovf) {
+            pthread_spin_unlock(&s->lock);
+            return -1;
+        }
+        ovf->seq = seq;
+        ovf->msg_tm_create = msg_tm_create;
+        cmn_memcpy(ovf->msg_uuid, msg_uuid, 16);
+        ovf->payload_len = payload_len;
+        if (payload_len > 0 && payload) cmn_memcpy(ovf->payload, payload, payload_len);
+        ovf->crc32 = mb_crc32_compute(0, ovf->payload, payload_len);
+        if (slots[idx].flags & SLOT_FLAG_OVERFLOW) {
+            void *old_ovf;
+            cmn_memcpy(&old_ovf, &slots[idx].offset, sizeof(void *));
+            cmn_free(old_ovf);
+        }
+        cmn_memcpy(&slots[idx].offset, &ovf, sizeof(void *));
+        slots[idx].total_len = (uint32_t)new_rec_bytes;
+        slots[idx].flags |= SLOT_FLAG_OVERFLOW;
+    }
+    pthread_spin_unlock(&s->lock);
+    return 0;
 }
 
 mb_sub_cursor_t *mb_stream_subscribe(mb_stream_t *s, uint64_t consumer_id,

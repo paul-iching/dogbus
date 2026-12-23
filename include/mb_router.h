@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #define MB_ROUTER_MAX_STREAMS 256
+#define MB_DEFAULT_MAX_COLD_BYTES (256ULL * 1024ULL * 1024ULL)
 
 typedef struct {
     char             name[MB_STREAM_NAME_MAX];
@@ -41,5 +42,7 @@ mb_stream_entry_t *mb_router_get_or_create(mb_router_t *r,
 
 mb_stream_entry_t *mb_router_find(mb_router_t *r, const char *name);
 size_t             mb_router_snapshot(mb_router_t *r, mb_stream_entry_t **out_list, size_t max_items);
+mb_status_t        mb_router_delete_stream(mb_router_t *r, const char *name);
+const char        *mb_router_data_dir(const mb_router_t *r);
 
 #endif /* MB_ROUTER_H */

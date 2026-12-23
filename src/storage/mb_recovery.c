@@ -133,7 +133,7 @@ int mb_recover_engine(const char *data_dir,
 
             if (dedup && hdr.msg_tm_create >= dedup_cutoff) {
                 uint64_t dummy_orig = 0;
-                if (!mb_dedup_upsert(dedup, hdr.msg_uuid, hdr.msg_tm_create,
+                if (!mb_dedup_upsert(dedup, stream_name, hdr.msg_uuid, hdr.msg_tm_create,
                                      hdr.seq, &dummy_orig)) {
                     out_stats->dedup_rebuilt_entries++;
                 }
@@ -144,11 +144,18 @@ int mb_recover_engine(const char *data_dir,
                 mb_stream_append_loose(stream, hdr.msg_uuid, hdr.msg_tm_create,
                                        payload, hdr.payload_len, &assigned);
                 out_stats->wal_replayed_appends++;
-            } else if (hdr.rec_type == WAL_REC_OVERWRITE && hdr.seq > cold_max_seq) {
-                mb_pub_result_t ow_res;
-                mb_stream_publish(stream, dedup, hdr.msg_uuid, hdr.msg_tm_create,
-                                  hdr.seq, hdr.msg_tm_create, payload, hdr.payload_len, &ow_res);
-                out_stats->wal_replayed_overwrites++;
+            } else if (hdr.rec_type == WAL_REC_OVERWRITE) {
+                if (hdr.seq > cold_max_seq) {
+                    mb_pub_result_t ow_res;
+                    mb_stream_publish(stream, dedup, hdr.msg_uuid, hdr.msg_tm_create,
+                                      hdr.seq, hdr.msg_tm_create, payload, hdr.payload_len, &ow_res);
+                    out_stats->wal_replayed_overwrites++;
+                } else if (cold) {
+                    if (mb_cold_overwrite(cold, hdr.seq, hdr.msg_uuid, hdr.msg_tm_create,
+                                          payload, hdr.payload_len) == 0) {
+                        out_stats->wal_replayed_overwrites++;
+                    }
+                }
             }
         }
 

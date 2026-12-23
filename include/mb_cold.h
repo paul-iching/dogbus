@@ -32,6 +32,14 @@ void             mb_cold_close(mb_cold_store_t *cs);
 
 size_t   mb_cold_reconcile_stream(mb_cold_store_t *cs, mb_stream_t *s, uint64_t server_now_sec);
 uint64_t mb_cold_enforce_retention(mb_cold_store_t *cs, mb_stream_t *s, uint64_t max_cold_bytes);
+int      mb_cold_overwrite(mb_cold_store_t *cs, uint64_t seq,
+                           const uint8_t msg_uuid[16], uint64_t msg_tm_create,
+                           const void *payload, uint32_t payload_len);
+int      mb_cold_read_seq(mb_cold_store_t *cs, uint64_t seq,
+                          mb_msg_record_t *out_hdr, void *payload_buf, size_t buf_cap);
+uint64_t mb_cold_max_seq(const mb_cold_store_t *cs);
+int      mb_cold_sync(mb_cold_store_t *cs);
+int      mb_cold_delete_files(const char *dir_path, const char *stream_name);
 
 void mb_cold_hot_pull_range(mb_cold_store_t *cs, mb_stream_t *s,
                             mb_rate_limiter_t *limiter,
