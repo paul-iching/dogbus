@@ -23,7 +23,8 @@ struct mb_hp_domain {
 
 mb_hp_domain_t *mb_hp_domain_create(mb_reclaim_fn reclaim_cb, void *cb_ctx) {
     if (!reclaim_cb) return NULL;
-    mb_hp_domain_t *dom = aligned_alloc(MB_CACHE_LINE_SIZE, sizeof(mb_hp_domain_t));
+    mb_hp_domain_t *dom = aligned_alloc(MB_CACHE_LINE_SIZE,
+                                        MB_ALIGN_UP(sizeof(mb_hp_domain_t), MB_CACHE_LINE_SIZE));
     if (!dom) return NULL;
     memset(dom, 0, sizeof(mb_hp_domain_t));
     dom->reclaim_cb = reclaim_cb;

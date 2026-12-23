@@ -5,7 +5,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-option(SANITIZE "Enable sanitizers: none, asan, tsan" "none")
+set(SANITIZE "none" CACHE STRING "Enable sanitizers: none, asan, tsan")
 add_compile_options(-Wall -Wextra -Werror -Wno-unused-parameter -D_GNU_SOURCE)
 
 if(SANITIZE STREQUAL "asan")
@@ -91,7 +91,7 @@ add_executable(mb_bench tools/mb_bench.c)
 target_link_libraries(mb_bench PRIVATE mb_client_sdk mb_engine mb_core Threads::Threads)
 
 enable_testing()
-foreach(t test_sprint0 test_sprint1 test_sprint2 test_sprint3 test_sprint4)
+foreach(t test_sprint0 test_sprint1 test_sprint2 test_sprint3 test_sprint4 test_regressions)
     add_executable(${t} tests/${t}.c)
     target_link_libraries(${t} PRIVATE mb_engine mb_core Threads::Threads)
     add_test(NAME ${t} COMMAND ${t})

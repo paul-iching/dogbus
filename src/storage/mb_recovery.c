@@ -6,8 +6,12 @@
 
 static uint64_t load_cold_index_boundary(const char *dir_path, const char *stream_name,
                                          mb_stream_t *stream, uint64_t *out_msgs) {
-    char idx_path[256];
-    cmn_snprintf(idx_path, sizeof(idx_path), "%s/%s_000001.idx", dir_path, stream_name);
+    char idx_path[640];
+    int idx_n = cmn_snprintf(idx_path, sizeof(idx_path), "%s/%s_000001.idx", dir_path, stream_name);
+    if (idx_n < 0 || (size_t)idx_n >= sizeof(idx_path)) {
+        *out_msgs = 0;
+        return 0;
+    }
     int fd = open(idx_path, O_RDONLY);
     if (fd < 0) {
         *out_msgs = 0;
@@ -62,8 +66,12 @@ int mb_recover_engine(const char *data_dir,
     uint64_t cold_max_seq = load_cold_index_boundary(data_dir, stream_name, stream,
                                                      &out_stats->cold_recovered_msgs);
 
-    char wal_path[256];
-    cmn_snprintf(wal_path, sizeof(wal_path), "%s/wal_000001.log", data_dir);
+    char wal_path[640];
+    int wal_n = cmn_snprintf(wal_path, sizeof(wal_path), "%s/wal_000001.log", data_dir);
+    if (wal_n < 0 || (size_t)wal_n >= sizeof(wal_path)) {
+        out_stats->final_max_seq = cold_max_seq;
+        return 0;
+    }
     int fd = open(wal_path, O_RDWR);
     if (fd < 0) {
         out_stats->final_max_seq = cold_max_seq;

@@ -8,6 +8,7 @@
 
 #define MB_CACHE_LINE_SIZE 64
 #define MB_CACHE_ALIGNED __attribute__((aligned(MB_CACHE_LINE_SIZE)))
+#define MB_ALIGN_UP(n, a) (((n) + ((a) - 1)) & ~((size_t)(a) - 1))
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define mb_cpu_relax() __builtin_ia32_pause()

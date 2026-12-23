@@ -14,7 +14,7 @@ typedef struct __attribute__((packed)) {
 } mb_stream_meta_rec_t;
 
 struct mb_router {
-    char                 data_dir[256];
+    char                 data_dir[448];
     mb_dedup_table_t    *dedup;
     mb_server_manager_t *manager;
     pthread_rwlock_t     rwlock;
@@ -30,8 +30,9 @@ static uint64_t now_unix_sec(void) {
 
 static void persist_stream_meta(const char *data_dir, const mb_stream_entry_t *ent) {
     mkdir(data_dir, 0755);
-    char meta_path[256];
-    cmn_snprintf(meta_path, sizeof(meta_path), "%s/streams.meta", data_dir);
+    char meta_path[512];
+    int n = cmn_snprintf(meta_path, sizeof(meta_path), "%s/streams.meta", data_dir);
+    if (n < 0 || (size_t)n >= sizeof(meta_path)) return;
     FILE *fp = fopen(meta_path, "ab");
     if (!fp) return;
 
@@ -49,8 +50,9 @@ static void persist_stream_meta(const char *data_dir, const mb_stream_entry_t *e
 }
 
 static void load_persisted_streams(mb_router_t *r) {
-    char meta_path[256];
-    cmn_snprintf(meta_path, sizeof(meta_path), "%s/streams.meta", r->data_dir);
+    char meta_path[512];
+    int n = cmn_snprintf(meta_path, sizeof(meta_path), "%s/streams.meta", r->data_dir);
+    if (n < 0 || (size_t)n >= sizeof(meta_path)) return;
     FILE *fp = fopen(meta_path, "rb");
     if (!fp) return;
 
@@ -72,7 +74,7 @@ static void load_persisted_streams(mb_router_t *r) {
         if (exists || r->count >= MB_ROUTER_MAX_STREAMS) continue;
 
         mb_stream_entry_t *ent = cmn_calloc(1, sizeof(mb_stream_entry_t));
-        strncpy(ent->name, rec.name, MB_STREAM_NAME_MAX - 1);
+        cmn_snprintf(ent->name, sizeof(ent->name), "%s", rec.name);
         ent->max_cold_bytes = rec.max_cold_bytes;
         ent->stream = mb_stream_create(ent->name, (mb_stream_mode_t)rec.mode);
         ent->cold   = mb_cold_open(r->data_dir, ent->name);
@@ -94,7 +96,7 @@ mb_router_t *mb_router_create(const char *data_dir,
                               mb_server_manager_t *manager) {
     mb_router_t *r = cmn_calloc(1, sizeof(mb_router_t));
     if (!r) return NULL;
-    strncpy(r->data_dir, data_dir, sizeof(r->data_dir) - 1);
+    cmn_snprintf(r->data_dir, sizeof(r->data_dir), "%s", data_dir);
     r->dedup = dedup;
     r->manager = manager;
     pthread_rwlock_init(&r->rwlock, NULL);
@@ -160,7 +162,7 @@ mb_status_t mb_router_create_stream_explicit(mb_router_t *r,
         return ERR_INTERNAL_IO;
     }
 
-    strncpy(ent->name, name, MB_STREAM_NAME_MAX - 1);
+    cmn_snprintf(ent->name, sizeof(ent->name), "%s", name);
     ent->max_cold_bytes = max_cold_bytes;
     ent->stream = mb_stream_create(ent->name, mode);
     ent->cold   = mb_cold_open(r->data_dir, ent->name);

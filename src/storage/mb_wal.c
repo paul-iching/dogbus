@@ -6,7 +6,7 @@
 
 struct mb_wal {
     int             fd;
-    char            file_path[256];
+    char            file_path[512];
     pthread_mutex_t lock;
 
     uint8_t        *write_buf;
@@ -23,7 +23,11 @@ mb_wal_t *mb_wal_open(const char *dir_path, size_t buf_capacity) {
     mb_wal_t *wal = cmn_calloc(1, sizeof(mb_wal_t));
     if (!wal) return NULL;
 
-    cmn_snprintf(wal->file_path, sizeof(wal->file_path), "%s/wal_000001.log", dir_path);
+    int path_n = cmn_snprintf(wal->file_path, sizeof(wal->file_path), "%s/wal_000001.log", dir_path);
+    if (path_n < 0 || (size_t)path_n >= sizeof(wal->file_path)) {
+        cmn_free(wal);
+        return NULL;
+    }
     wal->fd = open(wal->file_path, O_CREAT | O_RDWR | O_APPEND, 0644);
     if (wal->fd < 0) {
         cmn_free(wal);
@@ -31,7 +35,13 @@ mb_wal_t *mb_wal_open(const char *dir_path, size_t buf_capacity) {
     }
 
     wal->buf_cap = (buf_capacity >= 65536) ? buf_capacity : (4U * 1024U * 1024U);
+    wal->buf_cap = MB_ALIGN_UP(wal->buf_cap, MB_CACHE_LINE_SIZE);
     wal->write_buf = aligned_alloc(MB_CACHE_LINE_SIZE, wal->buf_cap);
+    if (!wal->write_buf) {
+        close(wal->fd);
+        cmn_free(wal);
+        return NULL;
+    }
     pthread_mutex_init(&wal->lock, NULL);
     atomic_init(&wal->next_lsn, 1);
     atomic_init(&wal->flushed_lsn, 0);
@@ -97,6 +107,15 @@ int mb_wal_append(mb_wal_t *wal, mb_wal_rec_type_t type,
     cmn_memcpy(hdr.msg_uuid, msg_uuid, 16);
 
     uint8_t *dst = wal->write_buf + wal->buf_used;
+    uint8_t *tmp = NULL;
+    if (total > wal->buf_cap) {
+        tmp = cmn_alloc(total);
+        if (!tmp) {
+            pthread_mutex_unlock(&wal->lock);
+            return -1;
+        }
+        dst = tmp;
+    }
     cmn_memcpy(dst, &hdr, sizeof(hdr));
     cmn_memcpy(dst + sizeof(hdr), stream_name, s_len);
     if (payload_len > 0 && payload) cmn_memcpy(dst + sizeof(hdr) + s_len, payload, payload_len);
@@ -104,6 +123,28 @@ int mb_wal_append(mb_wal_t *wal, mb_wal_rec_type_t type,
     uint32_t crc = mb_crc32_compute(0, dst + offsetof(mb_wal_header_t, rec_type),
                                     total - offsetof(mb_wal_header_t, rec_type));
     cmn_memcpy(dst + offsetof(mb_wal_header_t, crc32), &crc, sizeof(crc));
+
+    if (tmp) {
+        size_t written = 0;
+        while (written < total) {
+            ssize_t n = write(wal->fd, tmp + written, total - written);
+            if (n <= 0) {
+                cmn_free(tmp);
+                pthread_mutex_unlock(&wal->lock);
+                return -1;
+            }
+            written += (size_t)n;
+        }
+        cmn_free(tmp);
+        if (fdatasync(wal->fd) != 0) {
+            pthread_mutex_unlock(&wal->lock);
+            return -1;
+        }
+        atomic_store_explicit(&wal->flushed_lsn, lsn, memory_order_release);
+        pthread_mutex_unlock(&wal->lock);
+        if (out_lsn) *out_lsn = lsn;
+        return 0;
+    }
 
     wal->buf_used += total;
     atomic_fetch_add_explicit(&wal->pending_bytes, total, memory_order_release);

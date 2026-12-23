@@ -53,3 +53,8 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# Build directories and runtime data
+build/
+build-*/
+msgbus_data/

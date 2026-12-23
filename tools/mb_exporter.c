@@ -150,35 +150,37 @@ static int fetch_and_render_metrics(exporter_ctx_t *ctx, int *bus_fd, uint64_t *
                 tmp + off, PROM_BUF_SIZE - off,
                 "# HELP msgbus_memory_limit_bytes Configured memory limit in bytes.\n"
                 "# TYPE msgbus_memory_limit_bytes gauge\n"
-                "msgbus_memory_limit_bytes %lu\n"
+                "msgbus_memory_limit_bytes %llu\n"
                 "# HELP msgbus_memory_rss_bytes Current process resident set size in bytes.\n"
                 "# TYPE msgbus_memory_rss_bytes gauge\n"
-                "msgbus_memory_rss_bytes %lu\n"
+                "msgbus_memory_rss_bytes %llu\n"
                 "# HELP msgbus_disk_free_bytes Available disk space in data directory.\n"
                 "# TYPE msgbus_disk_free_bytes gauge\n"
-                "msgbus_disk_free_bytes %lu\n"
+                "msgbus_disk_free_bytes %llu\n"
                 "# HELP msgbus_wal_flushed_lsn Latest fdatasync-committed WAL LSN.\n"
                 "# TYPE msgbus_wal_flushed_lsn counter\n"
-                "msgbus_wal_flushed_lsn %lu\n"
+                "msgbus_wal_flushed_lsn %llu\n"
                 "# HELP msgbus_active_sessions Active connected sessions by role.\n"
                 "# TYPE msgbus_active_sessions gauge\n"
                 "msgbus_active_sessions{role=\"producer\"} %u\n"
                 "msgbus_active_sessions{role=\"consumer\"} %u\n"
                 "# HELP msgbus_session_timeout_kicked_total Total sessions evicted on heartbeat timeout.\n"
                 "# TYPE msgbus_session_timeout_kicked_total counter\n"
-                "msgbus_session_timeout_kicked_total %lu\n"
+                "msgbus_session_timeout_kicked_total %llu\n"
                 "# HELP msgbus_messages_published_total Total accepted publish operations.\n"
                 "# TYPE msgbus_messages_published_total counter\n"
-                "msgbus_messages_published_total %lu\n"
+                "msgbus_messages_published_total %llu\n"
                 "# HELP msgbus_messages_overwritten_total Total in-place UUID overwrites within 5m window.\n"
                 "# TYPE msgbus_messages_overwritten_total counter\n"
-                "msgbus_messages_overwritten_total %lu\n"
+                "msgbus_messages_overwritten_total %llu\n"
                 "# HELP msgbus_messages_pushed_total Total real-time Push frames dispatched.\n"
                 "# TYPE msgbus_messages_pushed_total counter\n"
-                "msgbus_messages_pushed_total %lu\n",
-                get_be64(s + 0), get_be64(s + 8), get_be64(s + 16), get_be64(s + 24),
-                get_be32(s + 32), get_be32(s + 36), get_be64(s + 40),
-                get_be64(s + 48), get_be64(s + 56), get_be64(s + 64));
+                "msgbus_messages_pushed_total %llu\n",
+                (unsigned long long)get_be64(s + 0), (unsigned long long)get_be64(s + 8),
+                (unsigned long long)get_be64(s + 16), (unsigned long long)get_be64(s + 24),
+                get_be32(s + 32), get_be32(s + 36), (unsigned long long)get_be64(s + 40),
+                (unsigned long long)get_be64(s + 48), (unsigned long long)get_be64(s + 56),
+                (unsigned long long)get_be64(s + 64));
         }
         pos += slen;
     }

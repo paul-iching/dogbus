@@ -7,7 +7,8 @@ static inline bool is_power_of_two(size_t n) {
 
 int mb_mpsc_init(mb_mpsc_queue_t *q, size_t capacity_pow2) {
     if (!q || !is_power_of_two(capacity_pow2)) return -1;
-    q->slots = aligned_alloc(MB_CACHE_LINE_SIZE, sizeof(mb_mpsc_slot_t) * capacity_pow2);
+    q->slots = aligned_alloc(MB_CACHE_LINE_SIZE,
+                             MB_ALIGN_UP(sizeof(mb_mpsc_slot_t) * capacity_pow2, MB_CACHE_LINE_SIZE));
     if (!q->slots) return -1;
     for (size_t i = 0; i < capacity_pow2; i++) {
         atomic_init(&q->slots[i].seq, i);

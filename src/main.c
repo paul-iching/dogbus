@@ -270,11 +270,15 @@ static void on_client_frame(mb_worker_t *w, uint64_t conn_id,
                               exp_seq, now_s, payload, plen, &res);
             if (res.status == STATUS_OK) {
                 uint64_t lsn = 0;
-                mb_wal_append(ctx->wal,
-                              res.is_overwrite ? WAL_REC_OVERWRITE : WAL_REC_APPEND,
-                              ent->name, res.assigned_seq,
-                              uuid, msg_tm, payload, plen, &lsn);
-                mb_manager_inc_pub(ctx->manager, res.is_overwrite);
+                if (mb_wal_append(ctx->wal,
+                                  res.is_overwrite ? WAL_REC_OVERWRITE : WAL_REC_APPEND,
+                                  ent->name, res.assigned_seq,
+                                  uuid, msg_tm, payload, plen, &lsn) != 0) {
+                    res.status = ERR_INTERNAL_IO;
+                    mb_manager_inc_err(ctx->manager, res.status);
+                } else {
+                    mb_manager_inc_pub(ctx->manager, res.is_overwrite);
+                }
             } else {
                 mb_manager_inc_err(ctx->manager, res.status);
             }
@@ -336,8 +340,13 @@ static void on_client_frame(mb_worker_t *w, uint64_t conn_id,
                         .conn_id = conn_id, .worker = w, .stream_ent = ent,
                         .cursor = cur, .stats_interval_ms = stats_ms, .pull_in_flight = false
                     };
+                } else {
+                    pthread_mutex_unlock(&ctx->sub_lock);
+                    mb_stream_unsubscribe(ent->stream, conn_id);
+                    cur = NULL;
+                    st = ERR_INTERNAL_IO;
                 }
-                pthread_mutex_unlock(&ctx->sub_lock);
+                if (st == STATUS_OK) pthread_mutex_unlock(&ctx->sub_lock);
             }
         }
 
@@ -412,15 +421,18 @@ static void on_client_frame(mb_worker_t *w, uint64_t conn_id,
         }
 
         pthread_mutex_lock(&ctx->sub_lock);
-        active_sub_t *target_sub = NULL;
+        bool found_sub = false;
+        bool already_pulling = false;
         for (size_t i = 0; i < ctx->sub_count; i++) {
             if (ctx->subs[i].conn_id == conn_id && ctx->subs[i].stream_ent == ent) {
-                target_sub = &ctx->subs[i];
+                found_sub = true;
+                already_pulling = ctx->subs[i].pull_in_flight;
+                if (!already_pulling) ctx->subs[i].pull_in_flight = true;
                 break;
             }
         }
-        if (target_sub && target_sub->pull_in_flight) {
-            pthread_mutex_unlock(&ctx->sub_lock);
+        pthread_mutex_unlock(&ctx->sub_lock);
+        if (found_sub && already_pulling) {
             uint8_t empty[32] = {0};
             mb_frame_header_t rh = {
                 .magic = MB_PROTO_MAGIC, .version = MB_PROTO_VERSION,
@@ -430,8 +442,6 @@ static void on_client_frame(mb_worker_t *w, uint64_t conn_id,
             mb_worker_send_frame(w, conn_id, &rh, empty, false);
             return;
         }
-        if (target_sub) target_sub->pull_in_flight = true;
-        pthread_mutex_unlock(&ctx->sub_lock);
 
         const size_t max_bytes = 2U * 1024U * 1024U;
         uint8_t *resp_buf = cmn_alloc(32 + max_bytes);
@@ -467,7 +477,12 @@ static void on_client_frame(mb_worker_t *w, uint64_t conn_id,
         cmn_free(resp_buf);
 
         pthread_mutex_lock(&ctx->sub_lock);
-        if (target_sub) target_sub->pull_in_flight = false;
+        for (size_t i = 0; i < ctx->sub_count; i++) {
+            if (ctx->subs[i].conn_id == conn_id && ctx->subs[i].stream_ent == ent) {
+                ctx->subs[i].pull_in_flight = false;
+                break;
+            }
+        }
         pthread_mutex_unlock(&ctx->sub_lock);
         return;
     }
@@ -509,8 +524,13 @@ int main(int argc, char **argv) {
     int port = (argc > 1) ? atoi(argv[1]) : DEFAULT_PORT;
     const char *data_dir = (argc > 2) ? argv[2] : "./msgbus_data";
 
-    signal(SIGINT, handle_sig);
-    signal(SIGTERM, handle_sig);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* no SA_RESTART: allow accept() to observe shutdown */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
     mb_crc32_init();
 
     server_ctx_t ctx;
@@ -520,6 +540,10 @@ int main(int argc, char **argv) {
     ctx.dedup = mb_dedup_create(65536);
     mb_limiter_init(&ctx.cold_limiter, 20U * 1024U * 1024U, 4U * 1024U * 1024U);
     ctx.wal = mb_wal_open(data_dir, 4U * 1024U * 1024U);
+    if (!ctx.wal) {
+        fprintf(stderr, "failed to open WAL in %s\n", data_dir);
+        return 1;
+    }
 
     mb_manager_cfg_t mcfg = {
         .mem_limit_bytes       = 2ULL * 1024ULL * 1024ULL * 1024ULL,

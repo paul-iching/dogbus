@@ -16,7 +16,8 @@ static uint8_t random_skip_level(void) {
 }
 
 static mb_batch_frame_t *alloc_batch_frame(uint64_t start_seq) {
-    mb_batch_frame_t *f = aligned_alloc(MB_CACHE_LINE_SIZE, sizeof(mb_batch_frame_t));
+    mb_batch_frame_t *f = aligned_alloc(MB_CACHE_LINE_SIZE,
+                                        MB_ALIGN_UP(sizeof(mb_batch_frame_t), MB_CACHE_LINE_SIZE));
     if (!f) return NULL;
     memset(f, 0, sizeof(mb_batch_frame_t));
     f->start_seq   = start_seq;
@@ -68,7 +69,7 @@ static mb_batch_frame_t *skiplist_find_frame(mb_stream_t *s, uint64_t target_seq
 mb_stream_t *mb_stream_create(const char *name, mb_stream_mode_t mode) {
     mb_stream_t *s = cmn_calloc(1, sizeof(mb_stream_t));
     if (!s) return NULL;
-    strncpy(s->name, name, MB_STREAM_NAME_MAX - 1);
+    cmn_snprintf(s->name, sizeof(s->name), "%s", name);
     s->mode = mode;
     atomic_init(&s->min_seq, 0);
     atomic_init(&s->max_seq, 0);

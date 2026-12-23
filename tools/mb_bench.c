@@ -112,12 +112,13 @@ int main(int argc, char **argv) {
     uint64_t p99 = all_lat[total_samples * 99 / 100];
 
     printf("=== MessageBus Benchmark Report ===\n");
-    printf("Threads=%d, TotalRequests=%zu, Success=%lu (Overwrites=%lu)\n",
-           threads, total_samples, total_ok, total_ow);
+    printf("Threads=%d, TotalRequests=%zu, Success=%llu (Overwrites=%llu)\n",
+           threads, total_samples, (unsigned long long)total_ok, (unsigned long long)total_ow);
     printf("Throughput : %.2f msg/s (%.2f MB/s)\n",
            (double)total_ok / elapsed_sec,
            ((double)total_ok * payload_bytes) / (1048576.0 * elapsed_sec));
-    printf("Latency    : P50 = %lu us, P99 = %lu us\n", p50, p99);
+    printf("Latency    : P50 = %llu us, P99 = %llu us\n",
+           (unsigned long long)p50, (unsigned long long)p99);
 
     cmn_free(all_lat);
     cmn_free(args);

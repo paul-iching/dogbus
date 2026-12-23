@@ -177,6 +177,10 @@ static void *client_io_loop(void *arg) {
                 mb_frame_header_t hdr;
                 const uint8_t *body = NULL;
                 int rc = mb_parser_feed(&parser, buf + off, len - off, &consumed, &hdr, &body);
+                if (rc < 0) {
+                    atomic_store(&cli->running, false);
+                    break;
+                }
                 if (rc != 1) break;
 
                 if (hdr.opcode == OP_PUSH_MSG && hdr.body_len >= 40) {
@@ -187,7 +191,8 @@ static void *client_io_loop(void *arg) {
                     cmn_memcpy(&crc_be, body + 32, 4);
                     cmn_memcpy(&plen_be, body + 36, 4);
                     uint32_t plen = be32toh(plen_be);
-                    if (mb_crc32_compute(0, body + 40, plen) == be32toh(crc_be)) {
+                    if (hdr.body_len >= 40ULL + plen &&
+                        mb_crc32_compute(0, body + 40, plen) == be32toh(crc_be)) {
                         handle_push_or_gap(cli, be64toh(s_be), be64toh(tm_be),
                                            body + 16, body + 40, plen);
                     }
@@ -214,22 +219,31 @@ static void *client_io_loop(void *arg) {
                     uint32_t mcnt = be32toh(count_be);
                     const uint8_t *rp = body + 32;
 
+                    size_t remain = (size_t)hdr.body_len - 32;
                     for (uint32_t i = 0; i < mcnt; i++) {
-                        const mb_msg_record_t *rec = (const mb_msg_record_t *)rp;
+                        if (remain < sizeof(mb_msg_record_t)) break;
+                        mb_msg_record_t rec_hdr;
+                        cmn_memcpy(&rec_hdr, rp, sizeof(rec_hdr));
+                        if (remain < sizeof(mb_msg_record_t) + rec_hdr.payload_len) break;
+                        const mb_msg_record_t *rec = &rec_hdr;
+                        uint8_t rec_uuid[16];
+                        cmn_memcpy(rec_uuid, rp + 16, 16);
+                        const uint8_t *rec_payload = rp + sizeof(mb_msg_record_t);
                         uint64_t exp = atomic_load(&cli->local_expected_seq);
                         if (rec->seq < exp) {
                             if (cli->deliver_cb) {
-                                cli->deliver_cb(rec->seq, rec->msg_uuid, rec->msg_tm_create,
-                                                rec->payload, rec->payload_len, true, cli->deliver_ctx);
+                                cli->deliver_cb(rec->seq, rec_uuid, rec->msg_tm_create,
+                                                rec_payload, rec->payload_len, true, cli->deliver_ctx);
                             }
                         } else if (rec->seq == exp) {
                             if (cli->deliver_cb) {
-                                cli->deliver_cb(rec->seq, rec->msg_uuid, rec->msg_tm_create,
-                                                rec->payload, rec->payload_len, false, cli->deliver_ctx);
+                                cli->deliver_cb(rec->seq, rec_uuid, rec->msg_tm_create,
+                                                rec_payload, rec->payload_len, false, cli->deliver_ctx);
                             }
                             atomic_store(&cli->local_expected_seq, exp + 1);
                         }
                         rp += sizeof(mb_msg_record_t) + rec->payload_len;
+                        remain -= sizeof(mb_msg_record_t) + rec->payload_len;
                     }
                     flush_reorder_buffer(cli);
 
@@ -361,7 +375,7 @@ mb_status_t mb_client_create_stream(mb_client_t *cli,
 int mb_client_subscribe(mb_client_t *cli, const char *stream_name,
                         uint64_t begin_seq, uint32_t stats_interval_ms,
                         mb_on_deliver_fn cb, void *cb_ctx) {
-    strncpy(cli->stream_name, stream_name, MB_STREAM_NAME_MAX - 1);
+    cmn_snprintf(cli->stream_name, sizeof(cli->stream_name), "%s", stream_name);
     cli->deliver_cb = cb;
     cli->deliver_ctx = cb_ctx;
     if (begin_seq > 0 && begin_seq != UINT64_MAX) {

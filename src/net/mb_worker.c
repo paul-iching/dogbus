@@ -210,11 +210,13 @@ static void process_ctrl_queue(mb_worker_t *w) {
 static void handle_conn_read(mb_worker_t *w, mb_conn_t *c) {
     for (;;) {
         if (c->recv_len == c->recv_cap) {
-            size_t new_cap = c->recv_cap * 2;
-            if (new_cap > MB_MAX_FRAME_BODY + MB_FRAME_HEADER_SIZE) {
+            size_t max_cap = MB_MAX_FRAME_BODY + MB_FRAME_HEADER_SIZE;
+            if (c->recv_cap >= max_cap) {
                 destroy_conn(w, c);
                 return;
             }
+            size_t new_cap = c->recv_cap * 2;
+            if (new_cap > max_cap) new_cap = max_cap;
             uint8_t *nb = cmn_realloc(c->recv_buf, new_cap);
             if (!nb) {
                 destroy_conn(w, c);
