@@ -5,6 +5,29 @@
 #define MAX_MANAGED_STREAMS 256
 #define SESSION_BUCKETS     1024
 
+typedef struct {
+    char     name[64];
+    uint64_t cold_max;
+} mb_cold_bound_t;
+
+typedef struct {
+    mb_cold_bound_t *bounds;
+    size_t           nbound;
+} mb_wal_keep_ctx_t;
+
+static bool wal_keep_uncheckpointed(const char *stream_name, uint8_t stream_len,
+                                    uint8_t rec_type, uint64_t seq, void *ctx) {
+    (void)rec_type;
+    mb_wal_keep_ctx_t *k = (mb_wal_keep_ctx_t *)ctx;
+    for (size_t i = 0; i < k->nbound; i++) {
+        if (cmn_strlen(k->bounds[i].name) == stream_len &&
+            cmn_memcmp(k->bounds[i].name, stream_name, stream_len) == 0) {
+            return seq > k->bounds[i].cold_max;
+        }
+    }
+    return true;
+}
+
 typedef struct mb_session {
     uint64_t          conn_id;
     mb_session_role_t role;
@@ -129,6 +152,19 @@ int mb_manager_register_stream(mb_server_manager_t *mgr, mb_stream_t *s,
     mgr->stream_count++;
     pthread_mutex_unlock(&mgr->stream_lock);
     return 0;
+}
+
+void mb_manager_unregister_stream(mb_server_manager_t *mgr, mb_stream_t *s) {
+    if (!mgr || !s) return;
+    pthread_mutex_lock(&mgr->stream_lock);
+    for (size_t i = 0; i < mgr->stream_count; i++) {
+        if (mgr->streams[i].stream == s) {
+            mgr->streams[i] = mgr->streams[mgr->stream_count - 1];
+            mgr->stream_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&mgr->stream_lock);
 }
 
 void mb_manager_set_stats_callback(mb_server_manager_t *mgr, mb_on_stats_tick_fn cb, void *ctx) {
@@ -258,7 +294,9 @@ static void *manager_loop(void *arg) {
         uint64_t now_sec = now_unix_sec();
 
         if (mgr->wal && mb_wal_pending_bytes(mgr->wal) > 0) {
-            mb_wal_flush(mgr->wal);
+            if (mb_wal_flush(mgr->wal) != 0) {
+                atomic_store_explicit(&mgr->bp_level, BP_LEVEL_RED, memory_order_release);
+            }
         }
 
         if (tick_count % 10 == 0) {
@@ -274,10 +312,27 @@ static void *manager_loop(void *arg) {
                 if (cs && st) {
                     mb_cold_reconcile_stream(cs, st, now_sec);
                     if (cap > 0) mb_cold_enforce_retention(cs, st, cap);
+                    mb_cold_sync(cs);
                 }
                 if (st && mgr->stats_cb) mgr->stats_cb(st, mgr->stats_ctx);
             }
             pthread_mutex_unlock(&mgr->stream_lock);
+
+            if (mgr->wal) {
+                mb_cold_bound_t bounds[MAX_MANAGED_STREAMS];
+                size_t nbound = 0;
+                pthread_mutex_lock(&mgr->stream_lock);
+                for (size_t i = 0; i < mgr->stream_count && nbound < MAX_MANAGED_STREAMS; i++) {
+                    if (!mgr->streams[i].stream) continue;
+                    cmn_snprintf(bounds[nbound].name, sizeof(bounds[nbound].name), "%s",
+                                 mgr->streams[i].stream->name);
+                    bounds[nbound].cold_max = mb_cold_max_seq(mgr->streams[i].cold);
+                    nbound++;
+                }
+                pthread_mutex_unlock(&mgr->stream_lock);
+                mb_wal_keep_ctx_t kctx = { .bounds = bounds, .nbound = nbound };
+                mb_wal_checkpoint(mgr->wal, wal_keep_uncheckpointed, &kctx);
+            }
         }
 
         if (tick_count % 100 == 0 && mgr->dedup) {

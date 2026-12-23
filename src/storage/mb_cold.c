@@ -1,6 +1,8 @@
 #include "mb_cold.h"
+#include "mb_crc32.h"
 #include "mb_dedup.h"
 #include "cmn_base.h"
+#include <errno.h>
 
 #define SLOT_FLAG_OVERFLOW 0x0001U
 
@@ -184,6 +186,9 @@ size_t mb_cold_reconcile_stream(mb_cold_store_t *cs, mb_stream_t *s, uint64_t se
             ssize_t unused = pwrite(cs->idx_fd, ent, sizeof(*ent),
                                     (off_t)((cs->idx_count - 1) * sizeof(*ent)));
             (void)unused;
+            if (fdatasync(cs->seg_fd) != 0 || fdatasync(cs->idx_fd) != 0) {
+                /* Keep going; recovery can still replay WAL. */
+            }
         }
         pthread_rwlock_unlock(&cs->rwlock);
         cmn_free(pack_buf);
@@ -234,12 +239,48 @@ uint64_t mb_cold_enforce_retention(mb_cold_store_t *cs, mb_stream_t *s, uint64_t
                 remain * sizeof(mb_cold_idx_entry_t));
     cs->idx_count = remain;
 
+    /* Compact remaining blocks into a new segment so disk is actually reclaimed. */
+    char dir_guess[8] = {0};
+    (void)dir_guess;
+    uint8_t *copy_buf = NULL;
+    size_t copy_cap = 0;
+    uint64_t new_off = 0;
+    int compact_ok = 1;
+    for (size_t i = 0; i < remain; i++) {
+        mb_cold_idx_entry_t *ent = &cs->idx_entries[i];
+        if (ent->byte_len > copy_cap) {
+            copy_cap = ent->byte_len;
+            copy_buf = cmn_realloc(copy_buf, copy_cap);
+        }
+        if (!copy_buf ||
+            pread(cs->seg_fd, copy_buf, ent->byte_len, (off_t)ent->file_offset) !=
+                (ssize_t)ent->byte_len ||
+            pwrite(cs->seg_fd, copy_buf, ent->byte_len, (off_t)new_off) !=
+                (ssize_t)ent->byte_len) {
+            compact_ok = 0;
+            break;
+        }
+        ent->file_offset = new_off;
+        new_off += ent->byte_len;
+    }
+    cmn_free(copy_buf);
+    if (compact_ok) {
+        if (ftruncate(cs->seg_fd, (off_t)new_off) == 0) {
+            cs->seg_file_size = new_off;
+        }
+        if (fdatasync(cs->seg_fd) != 0) compact_ok = 0;
+    }
+
     if (ftruncate(cs->idx_fd, 0) == 0) {
-        ssize_t unused = pwrite(cs->idx_fd, cs->idx_entries,
-                                remain * sizeof(mb_cold_idx_entry_t), 0);
-        (void)unused;
+        if (pwrite(cs->idx_fd, cs->idx_entries,
+                   remain * sizeof(mb_cold_idx_entry_t), 0) !=
+            (ssize_t)(remain * sizeof(mb_cold_idx_entry_t))) {
+            compact_ok = 0;
+        }
+        if (fdatasync(cs->idx_fd) != 0) compact_ok = 0;
     }
     pthread_rwlock_unlock(&cs->rwlock);
+    if (!compact_ok) return 0;
 
     uint64_t cur_min = atomic_load_explicit(&s->min_seq, memory_order_relaxed);
     while (new_min_seq > cur_min &&
@@ -350,3 +391,145 @@ void mb_cold_hot_pull_range(mb_cold_store_t *cs, mb_stream_t *s,
 
 uint64_t mb_cold_disk_bytes(const mb_cold_store_t *cs) { return cs ? cs->seg_file_size : 0; }
 uint32_t mb_cold_block_count(const mb_cold_store_t *cs) { return cs ? (uint32_t)cs->idx_count : 0; }
+
+uint64_t mb_cold_max_seq(const mb_cold_store_t *cs) {
+    if (!cs || cs->idx_count == 0) return 0;
+    return cs->idx_entries[cs->idx_count - 1].end_seq;
+}
+
+int mb_cold_sync(mb_cold_store_t *cs) {
+    if (!cs) return -1;
+    if (fdatasync(cs->seg_fd) != 0) return -1;
+    if (fdatasync(cs->idx_fd) != 0) return -1;
+    return 0;
+}
+
+int mb_cold_delete_files(const char *dir_path, const char *stream_name) {
+    char seg_path[640], idx_path[640];
+    cmn_snprintf(seg_path, sizeof(seg_path), "%s/%s_000001.seg", dir_path, stream_name);
+    cmn_snprintf(idx_path, sizeof(idx_path), "%s/%s_000001.idx", dir_path, stream_name);
+    if (unlink(seg_path) != 0 && errno != ENOENT) return -1;
+    if (unlink(idx_path) != 0 && errno != ENOENT) return -1;
+    return 0;
+}
+
+static int find_cold_block(mb_cold_store_t *cs, uint64_t seq, size_t *out_idx) {
+    size_t left = 0, right = cs->idx_count;
+    while (left < right) {
+        size_t mid = left + (right - left) / 2;
+        if (cs->idx_entries[mid].end_seq < seq) left = mid + 1;
+        else if (cs->idx_entries[mid].start_seq > seq) right = mid;
+        else {
+            *out_idx = mid;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int mb_cold_read_seq(mb_cold_store_t *cs, uint64_t seq,
+                     mb_msg_record_t *out_hdr, void *payload_buf, size_t buf_cap) {
+    if (!cs || seq == 0) return -1;
+    pthread_rwlock_rdlock(&cs->rwlock);
+    size_t found = 0;
+    if (find_cold_block(cs, seq, &found) != 0) {
+        pthread_rwlock_unlock(&cs->rwlock);
+        return -1;
+    }
+    mb_cold_idx_entry_t ent = cs->idx_entries[found];
+    uint8_t *blk = cmn_alloc(ent.byte_len);
+    ssize_t rn = pread(cs->seg_fd, blk, ent.byte_len, (off_t)ent.file_offset);
+    int rc = -1;
+    if (rn == (ssize_t)ent.byte_len) {
+        size_t off = 0;
+        while (off < ent.byte_len) {
+            mb_msg_record_t *rec = (mb_msg_record_t *)(blk + off);
+            size_t rlen = sizeof(mb_msg_record_t) + rec->payload_len;
+            if (rec->seq == seq) {
+                if (rec->payload_len <= buf_cap) {
+                    *out_hdr = *rec;
+                    if (rec->payload_len > 0 && payload_buf) {
+                        cmn_memcpy(payload_buf, rec->payload, rec->payload_len);
+                    }
+                    rc = 1;
+                }
+                break;
+            }
+            off += rlen;
+        }
+    }
+    cmn_free(blk);
+    pthread_rwlock_unlock(&cs->rwlock);
+    return rc;
+}
+
+int mb_cold_overwrite(mb_cold_store_t *cs, uint64_t seq,
+                      const uint8_t msg_uuid[16], uint64_t msg_tm_create,
+                      const void *payload, uint32_t payload_len) {
+    if (!cs || seq == 0) return -1;
+    pthread_rwlock_wrlock(&cs->rwlock);
+    size_t found = 0;
+    if (find_cold_block(cs, seq, &found) != 0) {
+        pthread_rwlock_unlock(&cs->rwlock);
+        return -1;
+    }
+    mb_cold_idx_entry_t ent = cs->idx_entries[found];
+    uint8_t *blk = cmn_alloc(ent.byte_len);
+    if (!blk || pread(cs->seg_fd, blk, ent.byte_len, (off_t)ent.file_offset) != (ssize_t)ent.byte_len) {
+        cmn_free(blk);
+        pthread_rwlock_unlock(&cs->rwlock);
+        return -1;
+    }
+
+    size_t new_cap = ent.byte_len + sizeof(mb_msg_record_t) + payload_len;
+    uint8_t *out = cmn_alloc(new_cap);
+    size_t used = 0;
+    size_t off = 0;
+    int replaced = 0;
+    while (off < ent.byte_len) {
+        mb_msg_record_t *rec = (mb_msg_record_t *)(blk + off);
+        size_t rlen = sizeof(mb_msg_record_t) + rec->payload_len;
+        if (rec->seq == seq) {
+            mb_msg_record_t hdr;
+            hdr.seq = seq;
+            hdr.msg_tm_create = msg_tm_create;
+            cmn_memcpy(hdr.msg_uuid, msg_uuid, 16);
+            hdr.payload_len = payload_len;
+            hdr.crc32 = mb_crc32_compute(0, payload, payload_len);
+            cmn_memcpy(out + used, &hdr, sizeof(hdr));
+            if (payload_len > 0 && payload) cmn_memcpy(out + used + sizeof(hdr), payload, payload_len);
+            used += sizeof(hdr) + payload_len;
+            replaced = 1;
+        } else {
+            cmn_memcpy(out + used, rec, rlen);
+            used += rlen;
+        }
+        off += rlen;
+    }
+    cmn_free(blk);
+    if (!replaced) {
+        cmn_free(out);
+        pthread_rwlock_unlock(&cs->rwlock);
+        return -1;
+    }
+
+    uint64_t new_offset = cs->seg_file_size;
+    if (pwrite(cs->seg_fd, out, used, (off_t)new_offset) != (ssize_t)used) {
+        cmn_free(out);
+        pthread_rwlock_unlock(&cs->rwlock);
+        return -1;
+    }
+    cs->seg_file_size += used;
+    cs->idx_entries[found].file_offset = new_offset;
+    cs->idx_entries[found].byte_len = (uint32_t)used;
+    if (pwrite(cs->idx_fd, &cs->idx_entries[found], sizeof(mb_cold_idx_entry_t),
+               (off_t)(found * sizeof(mb_cold_idx_entry_t))) != (ssize_t)sizeof(mb_cold_idx_entry_t) ||
+        fdatasync(cs->seg_fd) != 0 || fdatasync(cs->idx_fd) != 0) {
+        cmn_free(out);
+        pthread_rwlock_unlock(&cs->rwlock);
+        return -1;
+    }
+    cmn_free(out);
+    pthread_rwlock_unlock(&cs->rwlock);
+    return 0;
+}

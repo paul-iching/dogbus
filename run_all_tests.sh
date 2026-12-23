@@ -17,7 +17,8 @@ cmake --build build-rel -j"$(nproc)"
 
 echo "=== [4/4] Running Live Daemon Smoke & Benchmark Check ==="
 rm -rf /tmp/mb_smoke_data
-./build-rel/msgbusd 19090 /tmp/mb_smoke_data &
+export MSGBUS_AUTH_TOKEN="${MSGBUS_AUTH_TOKEN:-dogbus-test-token}"
+./build-rel/msgbusd 19090 /tmp/mb_smoke_data 127.0.0.1 &
 SRV_PID=$!
 trap 'kill -TERM $SRV_PID 2>/dev/null || true; rm -rf /tmp/mb_smoke_data' EXIT
 sleep 0.4

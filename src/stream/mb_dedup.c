@@ -6,6 +6,8 @@
 
 typedef struct {
     uint8_t  uuid[16];
+    uint8_t  stream_len;
+    char     stream[MB_DEDUP_STREAM_MAX];
     uint64_t orig_seq;
     uint64_t expire_at_sec;
     uint8_t  state;
@@ -22,11 +24,28 @@ struct mb_dedup_table {
     dedup_shard_t shards[DEDUP_SHARDS];
 };
 
-static uint64_t hash_uuid(const uint8_t uuid[16]) {
+static uint8_t stream_len_of(const char *stream_name) {
+    if (!stream_name) return 0;
+    size_t n = cmn_strlen(stream_name);
+    if (n >= MB_DEDUP_STREAM_MAX) n = MB_DEDUP_STREAM_MAX - 1;
+    return (uint8_t)n;
+}
+
+static bool slot_match(const dedup_slot_t *s, const char *stream_name,
+                       uint8_t slen, const uint8_t uuid[16]) {
+    return s->stream_len == slen &&
+           cmn_memcmp(s->uuid, uuid, 16) == 0 &&
+           (slen == 0 || cmn_memcmp(s->stream, stream_name, slen) == 0);
+}
+
+static uint64_t hash_key(const char *stream_name, uint8_t slen, const uint8_t uuid[16]) {
     uint64_t h1, h2;
     cmn_memcpy(&h1, uuid, 8);
     cmn_memcpy(&h2, uuid + 8, 8);
     h1 ^= h2 * 0x9E3779B97F4A7C15ULL;
+    for (uint8_t i = 0; i < slen; i++) {
+        h1 ^= (uint64_t)(uint8_t)stream_name[i] + 0x9E3779B97F4A7C15ULL + (h1 << 6) + (h1 >> 2);
+    }
     h1 ^= (h1 >> 30);
     h1 *= 0xBF58476D1CE4E5B9ULL;
     h1 ^= (h1 >> 27);
@@ -39,7 +58,8 @@ static void shard_rehash(dedup_shard_t *sh, size_t new_cap) {
     size_t alive = 0;
     for (size_t i = 0; i < sh->cap; i++) {
         if (sh->slots[i].state == 1) {
-            size_t idx = hash_uuid(sh->slots[i].uuid) & mask;
+            size_t idx = hash_key(sh->slots[i].stream, sh->slots[i].stream_len,
+                                  sh->slots[i].uuid) & mask;
             while (new_slots[idx].state == 1) idx = (idx + 1) & mask;
             new_slots[idx] = sh->slots[i];
             alive++;
@@ -73,10 +93,12 @@ void mb_dedup_destroy(mb_dedup_table_t *t) {
     cmn_free(t);
 }
 
-bool mb_dedup_upsert(mb_dedup_table_t *t, const uint8_t uuid[16],
+bool mb_dedup_upsert(mb_dedup_table_t *t, const char *stream_name,
+                     const uint8_t uuid[16],
                      uint64_t now_sec, uint64_t candidate_new_seq,
                      uint64_t *out_orig_seq) {
-    uint64_t h = hash_uuid(uuid);
+    uint8_t slen = stream_len_of(stream_name);
+    uint64_t h = hash_key(stream_name, slen, uuid);
     dedup_shard_t *sh = &t->shards[h & (DEDUP_SHARDS - 1)];
 
     pthread_spin_lock(&sh->lock);
@@ -97,7 +119,7 @@ bool mb_dedup_upsert(mb_dedup_table_t *t, const uint8_t uuid[16],
                 s->state = 2;
                 sh->count--;
                 if (first_avail == SIZE_MAX) first_avail = idx;
-            } else if (cmn_memcmp(s->uuid, uuid, 16) == 0) {
+            } else if (slot_match(s, stream_name, slen, uuid)) {
                 s->expire_at_sec = now_sec + MB_DEDUP_TTL_SEC;
                 *out_orig_seq = s->orig_seq;
                 pthread_spin_unlock(&sh->lock);
@@ -111,6 +133,9 @@ bool mb_dedup_upsert(mb_dedup_table_t *t, const uint8_t uuid[16],
 
     dedup_slot_t *ins = &sh->slots[first_avail];
     cmn_memcpy(ins->uuid, uuid, 16);
+    ins->stream_len = slen;
+    memset(ins->stream, 0, sizeof(ins->stream));
+    if (slen > 0) cmn_memcpy(ins->stream, stream_name, slen);
     ins->orig_seq = candidate_new_seq;
     ins->expire_at_sec = now_sec + MB_DEDUP_TTL_SEC;
     ins->state = 1;
@@ -121,9 +146,11 @@ bool mb_dedup_upsert(mb_dedup_table_t *t, const uint8_t uuid[16],
     return false;
 }
 
-bool mb_dedup_remove(mb_dedup_table_t *t, const uint8_t uuid[16]) {
+bool mb_dedup_remove(mb_dedup_table_t *t, const char *stream_name,
+                     const uint8_t uuid[16]) {
     if (!t || !uuid) return false;
-    uint64_t h = hash_uuid(uuid);
+    uint8_t slen = stream_len_of(stream_name);
+    uint64_t h = hash_key(stream_name, slen, uuid);
     dedup_shard_t *sh = &t->shards[h & (DEDUP_SHARDS - 1)];
 
     pthread_spin_lock(&sh->lock);
@@ -132,9 +159,33 @@ bool mb_dedup_remove(mb_dedup_table_t *t, const uint8_t uuid[16]) {
     for (size_t probe = 0; probe < sh->cap; probe++) {
         dedup_slot_t *s = &sh->slots[idx];
         if (s->state == 0) break;
-        if (s->state == 1 && cmn_memcmp(s->uuid, uuid, 16) == 0) {
+        if (s->state == 1 && slot_match(s, stream_name, slen, uuid)) {
             s->state = 2;
             sh->count--;
+            pthread_spin_unlock(&sh->lock);
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+    pthread_spin_unlock(&sh->lock);
+    return false;
+}
+
+bool mb_dedup_set_seq(mb_dedup_table_t *t, const char *stream_name,
+                      const uint8_t uuid[16], uint64_t orig_seq) {
+    if (!t || !uuid) return false;
+    uint8_t slen = stream_len_of(stream_name);
+    uint64_t h = hash_key(stream_name, slen, uuid);
+    dedup_shard_t *sh = &t->shards[h & (DEDUP_SHARDS - 1)];
+
+    pthread_spin_lock(&sh->lock);
+    size_t mask = sh->cap - 1;
+    size_t idx = (h >> 6) & mask;
+    for (size_t probe = 0; probe < sh->cap; probe++) {
+        dedup_slot_t *s = &sh->slots[idx];
+        if (s->state == 0) break;
+        if (s->state == 1 && slot_match(s, stream_name, slen, uuid)) {
+            s->orig_seq = orig_seq;
             pthread_spin_unlock(&sh->lock);
             return true;
         }

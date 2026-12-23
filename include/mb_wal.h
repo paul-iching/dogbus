@@ -35,9 +35,19 @@ int       mb_wal_append(mb_wal_t *wal, mb_wal_rec_type_t type,
                         const uint8_t msg_uuid[16], uint64_t msg_tm_create,
                         const void *payload, uint32_t payload_len,
                         uint64_t *out_lsn);
+int       mb_wal_append_durable(mb_wal_t *wal, mb_wal_rec_type_t type,
+                                const char *stream_name, uint64_t seq,
+                                const uint8_t msg_uuid[16], uint64_t msg_tm_create,
+                                const void *payload, uint32_t payload_len,
+                                uint64_t *out_lsn);
 int       mb_wal_flush(mb_wal_t *wal);
 
+typedef bool (*mb_wal_keep_fn)(const char *stream_name, uint8_t stream_len,
+                               uint8_t rec_type, uint64_t seq, void *ctx);
+int       mb_wal_checkpoint(mb_wal_t *wal, mb_wal_keep_fn keep, void *ctx);
+
 uint64_t  mb_wal_flushed_lsn(const mb_wal_t *wal);
+uint64_t  mb_wal_next_lsn(const mb_wal_t *wal);
 size_t    mb_wal_pending_bytes(const mb_wal_t *wal);
 
 #endif /* MB_WAL_H */

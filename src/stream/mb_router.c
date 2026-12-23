@@ -44,9 +44,46 @@ static void persist_stream_meta(const char *data_dir, const mb_stream_entry_t *e
     rec.max_cold_bytes = ent->max_cold_bytes;
     cmn_memcpy(rec.name, ent->name, rec.name_len);
 
-    fwrite(&rec, sizeof(rec), 1, fp);
+    if (fwrite(&rec, sizeof(rec), 1, fp) != 1) {
+        fclose(fp);
+        return;
+    }
     fflush(fp);
+    if (fsync(fileno(fp)) != 0) {
+        fclose(fp);
+        return;
+    }
     fclose(fp);
+}
+
+static void rewrite_stream_meta(mb_router_t *r) {
+    char meta_path[512], tmp_path[520];
+    cmn_snprintf(meta_path, sizeof(meta_path), "%s/streams.meta", r->data_dir);
+    cmn_snprintf(tmp_path, sizeof(tmp_path), "%s/streams.meta.tmp", r->data_dir);
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) return;
+    for (size_t i = 0; i < r->count; i++) {
+        mb_stream_entry_t *ent = r->entries[i];
+        mb_stream_meta_rec_t rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.magic          = MB_STREAM_META_MAGIC;
+        rec.mode           = (uint8_t)ent->stream->mode;
+        rec.name_len       = (uint8_t)cmn_strlen(ent->name);
+        rec.max_cold_bytes = ent->max_cold_bytes;
+        cmn_memcpy(rec.name, ent->name, rec.name_len);
+        if (fwrite(&rec, sizeof(rec), 1, fp) != 1) {
+            fclose(fp);
+            unlink(tmp_path);
+            return;
+        }
+    }
+    fflush(fp);
+    if (fsync(fileno(fp)) != 0) {
+        fclose(fp);
+        return;
+    }
+    fclose(fp);
+    if (rename(tmp_path, meta_path) != 0) unlink(tmp_path);
 }
 
 static void load_persisted_streams(mb_router_t *r) {
@@ -75,7 +112,7 @@ static void load_persisted_streams(mb_router_t *r) {
 
         mb_stream_entry_t *ent = cmn_calloc(1, sizeof(mb_stream_entry_t));
         cmn_snprintf(ent->name, sizeof(ent->name), "%s", rec.name);
-        ent->max_cold_bytes = rec.max_cold_bytes;
+        ent->max_cold_bytes = rec.max_cold_bytes ? rec.max_cold_bytes : MB_DEFAULT_MAX_COLD_BYTES;
         ent->stream = mb_stream_create(ent->name, (mb_stream_mode_t)rec.mode);
         ent->cold   = mb_cold_open(r->data_dir, ent->name);
 
@@ -163,7 +200,7 @@ mb_status_t mb_router_create_stream_explicit(mb_router_t *r,
     }
 
     cmn_snprintf(ent->name, sizeof(ent->name), "%s", name);
-    ent->max_cold_bytes = max_cold_bytes;
+    ent->max_cold_bytes = (max_cold_bytes == 0) ? MB_DEFAULT_MAX_COLD_BYTES : max_cold_bytes;
     ent->stream = mb_stream_create(ent->name, mode);
     ent->cold   = mb_cold_open(r->data_dir, ent->name);
 
@@ -213,4 +250,34 @@ size_t mb_router_snapshot(mb_router_t *r, mb_stream_entry_t **out_list, size_t m
     if (n > 0 && out_list) cmn_memcpy(out_list, r->entries, n * sizeof(mb_stream_entry_t *));
     pthread_rwlock_unlock(&r->rwlock);
     return n;
+}
+
+const char *mb_router_data_dir(const mb_router_t *r) {
+    return r ? r->data_dir : NULL;
+}
+
+mb_status_t mb_router_delete_stream(mb_router_t *r, const char *name) {
+    if (!r || !name) return ERR_STREAM_NOT_FOUND;
+    pthread_rwlock_wrlock(&r->rwlock);
+    size_t idx = SIZE_MAX;
+    for (size_t i = 0; i < r->count; i++) {
+        if (strcmp(r->entries[i]->name, name) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == SIZE_MAX) {
+        pthread_rwlock_unlock(&r->rwlock);
+        return ERR_STREAM_NOT_FOUND;
+    }
+    mb_stream_entry_t *ent = r->entries[idx];
+    mb_cold_close(ent->cold);
+    mb_stream_destroy(ent->stream);
+    mb_cold_delete_files(r->data_dir, ent->name);
+    cmn_free(ent);
+    r->entries[idx] = r->entries[r->count - 1];
+    r->count--;
+    rewrite_stream_meta(r);
+    pthread_rwlock_unlock(&r->rwlock);
+    return STATUS_OK;
 }

@@ -66,6 +66,7 @@ add_library(mb_engine STATIC
     src/stream/mb_dedup.c
     src/stream/mb_ingest_pull.c
     src/stream/mb_router.c
+    src/stream/mb_consumer.c
     src/storage/mb_wal.c
     src/storage/mb_cold.c
     src/storage/mb_recovery.c
@@ -97,7 +98,7 @@ foreach(t test_sprint0 test_sprint1 test_sprint2 test_sprint3 test_sprint4 test_
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
 
-foreach(e2e test_e2e_network test_chaos test_admin_stream)
+foreach(e2e test_e2e_network test_chaos test_admin_stream test_gaps_1_5)
     add_executable(${e2e} tests/${e2e}.c)
     target_link_libraries(${e2e} PRIVATE mb_client_sdk mb_engine mb_core Threads::Threads)
     add_test(NAME ${e2e} COMMAND ${e2e})

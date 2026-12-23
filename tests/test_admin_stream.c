@@ -31,6 +31,7 @@ static void stop_daemon(pid_t pid) {
 }
 
 int main(void) {
+    setenv("MSGBUS_AUTH_TOKEN", "dogbus-test-token", 1);
     const char *port_str = "19098";
     const int port = 19098;
     const char *data_dir = "/tmp/mb_admin_stream_test";
