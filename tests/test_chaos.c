@@ -1,5 +1,6 @@
 #include "mb_client.h"
 #include <assert.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,11 @@
 static pid_t spawn_server(const char *port_str, const char *data_dir) {
     pid_t pid = fork();
     if (pid == 0) {
+        int nullfd = open("/dev/null", O_RDWR);
+        if (nullfd >= 0) {
+            dup2(nullfd, STDOUT_FILENO);
+            dup2(nullfd, STDERR_FILENO);
+        }
         execl("./msgbusd", "msgbusd", port_str, data_dir, NULL);
         perror("execl msgbusd failed");
         exit(1);

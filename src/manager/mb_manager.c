@@ -239,7 +239,7 @@ static void evaluate_resource_backpressure(mb_server_manager_t *mgr) {
     }
 
     int prev = atomic_exchange_explicit(&mgr->bp_level, next_bp, memory_order_release);
-    if (prev != next_bp && mgr->cold_limiter && mgr->cfg.cold_read_rate_bps > 0) {
+    if (prev != (int)next_bp && mgr->cold_limiter && mgr->cfg.cold_read_rate_bps > 0) {
         uint64_t target_rate = (next_bp == BP_LEVEL_NORMAL)
                                ? mgr->cfg.cold_read_rate_bps
                                : (mgr->cfg.cold_read_rate_bps / 4);

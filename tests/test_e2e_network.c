@@ -1,5 +1,6 @@
 #include "mb_client.h"
 #include <assert.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,11 @@ int main(void) {
     (void)u1;
     pid_t srv_pid = fork();
     if (srv_pid == 0) {
+        int nullfd = open("/dev/null", O_RDWR);
+        if (nullfd >= 0) {
+            dup2(nullfd, STDOUT_FILENO);
+            dup2(nullfd, STDERR_FILENO);
+        }
         execl("./msgbusd", "msgbusd", "19092", "/tmp/mb_e2e_data", NULL);
         perror("execl msgbusd failed");
         exit(1);

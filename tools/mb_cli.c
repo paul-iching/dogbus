@@ -55,9 +55,11 @@ static int cmd_create_stream(int fd, const char *sname, const char *mode_str,
     if (rhdr.body_len >= 28 && recv(fd, resp, 28, MSG_WAITALL) != 28) return -1;
 
     if (rhdr.status == STATUS_OK) {
-        printf("[OK] Stream '%s' ready (mode=%s, created=%u, min_seq=%lu, max_seq=%lu, max_cold=%lu MB)\n",
+        printf("[OK] Stream '%s' ready (mode=%s, created=%u, min_seq=%llu, max_seq=%llu, max_cold=%llu MB)\n",
                sname, resp[0] == 1 ? "STRICT" : "LOOSE", resp[1],
-               get_be64(resp + 4), get_be64(resp + 12), get_be64(resp + 20) / (1024ULL * 1024ULL));
+               (unsigned long long)get_be64(resp + 4),
+               (unsigned long long)get_be64(resp + 12),
+               (unsigned long long)(get_be64(resp + 20) / (1024ULL * 1024ULL)));
         return 0;
     } else if (rhdr.status == ERR_STREAM_EXISTS) {
         fprintf(stderr, "[ERROR] Stream '%s' already exists (ERR_STREAM_EXISTS)\n", sname);
@@ -99,10 +101,12 @@ static int cmd_metrics(int fd) {
         const uint8_t *s = body + pos + 4;
         printf("Memory Limit / RSS : %.2f MB / %.2f MB\n",
                (double)get_be64(s + 0) / 1048576.0, (double)get_be64(s + 8) / 1048576.0);
-        printf("Disk Free / WAL LSN: %.2f GB / %lu\n",
-               (double)get_be64(s + 16) / 1073741824.0, get_be64(s + 24));
-        printf("Counters           : Pub=%lu, Overwrite=%lu, Push=%lu\n",
-               get_be64(s + 48), get_be64(s + 56), get_be64(s + 64));
+        printf("Disk Free / WAL LSN: %.2f GB / %llu\n",
+               (double)get_be64(s + 16) / 1073741824.0, (unsigned long long)get_be64(s + 24));
+        printf("Counters           : Pub=%llu, Overwrite=%llu, Push=%llu\n",
+               (unsigned long long)get_be64(s + 48),
+               (unsigned long long)get_be64(s + 56),
+               (unsigned long long)get_be64(s + 64));
     }
     cmn_free(body);
     return 0;

@@ -17,6 +17,7 @@ void              mb_dedup_destroy(mb_dedup_table_t *t);
 bool   mb_dedup_upsert(mb_dedup_table_t *t, const uint8_t uuid[16],
                        uint64_t now_sec, uint64_t candidate_new_seq,
                        uint64_t *out_orig_seq);
+bool   mb_dedup_remove(mb_dedup_table_t *t, const uint8_t uuid[16]);
 size_t mb_dedup_purge_expired(mb_dedup_table_t *t, uint64_t now_sec);
 size_t mb_dedup_active_count(const mb_dedup_table_t *t);
 

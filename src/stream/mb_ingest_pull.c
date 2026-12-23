@@ -122,7 +122,7 @@ void mb_stream_publish(mb_stream_t *s, mb_dedup_table_t *dedup,
     }
 
     if (s->mode == STREAM_MODE_STRICT && expected_seq != next_seq) {
-        mb_dedup_upsert(dedup, msg_uuid, UINT64_MAX - MB_DEDUP_TTL_SEC, 0, &orig_seq);
+        mb_dedup_remove(dedup, msg_uuid);
         pthread_spin_unlock(&s->lock);
 
         out_res->status  = (expected_seq > next_seq) ? ERR_SEQ_GAP : ERR_SEQ_STALE;
@@ -135,6 +135,9 @@ void mb_stream_publish(mb_stream_t *s, mb_dedup_table_t *dedup,
     uint64_t assigned = 0;
     mb_status_t st = mb_stream_append_loose(s, msg_uuid, msg_tm_create,
                                             payload, payload_len, &assigned);
+    if (st != STATUS_OK) {
+        mb_dedup_remove(dedup, msg_uuid);
+    }
     out_res->status       = st;
     out_res->assigned_seq = assigned;
     out_res->max_seq      = assigned;

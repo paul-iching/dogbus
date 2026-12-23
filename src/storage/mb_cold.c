@@ -65,9 +65,14 @@ mb_cold_store_t *mb_cold_open(const char *dir_path, const char *stream_name) {
     mb_cold_store_t *cs = cmn_calloc(1, sizeof(mb_cold_store_t));
     if (!cs) return NULL;
 
-    char seg_path[256], idx_path[256];
-    cmn_snprintf(seg_path, sizeof(seg_path), "%s/%s_000001.seg", dir_path, stream_name);
-    cmn_snprintf(idx_path, sizeof(idx_path), "%s/%s_000001.idx", dir_path, stream_name);
+    char seg_path[640], idx_path[640];
+    int seg_n = cmn_snprintf(seg_path, sizeof(seg_path), "%s/%s_000001.seg", dir_path, stream_name);
+    int idx_n = cmn_snprintf(idx_path, sizeof(idx_path), "%s/%s_000001.idx", dir_path, stream_name);
+    if (seg_n < 0 || idx_n < 0 ||
+        (size_t)seg_n >= sizeof(seg_path) || (size_t)idx_n >= sizeof(idx_path)) {
+        cmn_free(cs);
+        return NULL;
+    }
 
     cs->seg_fd = open(seg_path, O_CREAT | O_RDWR, 0644);
     cs->idx_fd = open(idx_path, O_CREAT | O_RDWR, 0644);
@@ -90,7 +95,12 @@ mb_cold_store_t *mb_cold_open(const char *dir_path, const char *stream_name) {
         if (pread(cs->idx_fd, cs->idx_entries, cnt * sizeof(mb_cold_idx_entry_t), 0) ==
             (ssize_t)(cnt * sizeof(mb_cold_idx_entry_t))) {
             cs->idx_count = cnt;
-            for (size_t i = 0; i < cnt; i++) cs->seg_file_size += cs->idx_entries[i].byte_len;
+            struct stat seg_st;
+            if (fstat(cs->seg_fd, &seg_st) == 0 && seg_st.st_size > 0) {
+                cs->seg_file_size = (uint64_t)seg_st.st_size;
+            } else {
+                for (size_t i = 0; i < cnt; i++) cs->seg_file_size += cs->idx_entries[i].byte_len;
+            }
         }
     }
     return cs;
@@ -223,7 +233,6 @@ uint64_t mb_cold_enforce_retention(mb_cold_store_t *cs, mb_stream_t *s, uint64_t
     cmn_memmove(cs->idx_entries, cs->idx_entries + drop_blocks,
                 remain * sizeof(mb_cold_idx_entry_t));
     cs->idx_count = remain;
-    cs->seg_file_size -= reclaimed_bytes;
 
     if (ftruncate(cs->idx_fd, 0) == 0) {
         ssize_t unused = pwrite(cs->idx_fd, cs->idx_entries,

@@ -121,6 +121,29 @@ bool mb_dedup_upsert(mb_dedup_table_t *t, const uint8_t uuid[16],
     return false;
 }
 
+bool mb_dedup_remove(mb_dedup_table_t *t, const uint8_t uuid[16]) {
+    if (!t || !uuid) return false;
+    uint64_t h = hash_uuid(uuid);
+    dedup_shard_t *sh = &t->shards[h & (DEDUP_SHARDS - 1)];
+
+    pthread_spin_lock(&sh->lock);
+    size_t mask = sh->cap - 1;
+    size_t idx = (h >> 6) & mask;
+    for (size_t probe = 0; probe < sh->cap; probe++) {
+        dedup_slot_t *s = &sh->slots[idx];
+        if (s->state == 0) break;
+        if (s->state == 1 && cmn_memcmp(s->uuid, uuid, 16) == 0) {
+            s->state = 2;
+            sh->count--;
+            pthread_spin_unlock(&sh->lock);
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+    pthread_spin_unlock(&sh->lock);
+    return false;
+}
+
 size_t mb_dedup_purge_expired(mb_dedup_table_t *t, uint64_t now_sec) {
     size_t purged = 0;
     for (int i = 0; i < DEDUP_SHARDS; i++) {
